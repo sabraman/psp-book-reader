@@ -44,6 +44,11 @@ public:
   void RenderTextWithKey(const char *text, uint64_t key, int x, int y,
                          uint32_t color, TextStyle style = TextStyle::NORMAL,
                          float angle = 0.0f);
+  // Render at logical viewport coordinates. TATE transforms the destination
+  // rectangle and rotates the cached text exactly once around its center.
+  void RenderTextInLogicalViewport(const char *text, uint64_t key, int x,
+                                   int y, uint32_t color,
+                                   TextStyle style = TextStyle::NORMAL);
 
   void RenderTextCentered(const char *text, int y, uint32_t color,
                           TextStyle style = TextStyle::NORMAL,
@@ -103,4 +108,7 @@ private:
   const size_t MAX_CACHE_SIZE = 120;
   const size_t MAX_METRICS_CACHE_SIZE = 1000;
   std::list<uint64_t> lruList;
+
+  CachedTexture *GetOrCreateCachedTexture(const char *text, uint64_t key,
+                                          TextStyle style);
 };

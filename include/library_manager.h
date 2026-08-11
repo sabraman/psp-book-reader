@@ -12,8 +12,10 @@ struct BookEntry {
   std::string author;
   SDL_Texture *thumbnail;
   int thumbW, thumbH;
+  bool thumbnailAttempted;
 
-  BookEntry() : thumbnail(nullptr), thumbW(0), thumbH(0) {}
+  BookEntry()
+      : thumbnail(nullptr), thumbW(0), thumbH(0), thumbnailAttempted(false) {}
 };
 
 class LibraryManager {

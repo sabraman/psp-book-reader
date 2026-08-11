@@ -46,8 +46,8 @@ launchable; the host target must remain independent of PSP and SDL headers.
 
 - Reconcile external font packaging and release assets.
 - Add fixture/stress coverage and memory telemetry.
-- Run host tests and, when PSPdev is available, `make clean && make` plus PSP
-  Go smoke checks. Report unavailable hardware/toolchain checks honestly.
+- Run host tests, `make` with PSPdev, PSP packaging checks, and an emulator
+  smoke pass. Report unavailable hardware/device checks honestly.
 
 ## Integration rules
 
@@ -64,6 +64,16 @@ The foundation through reader integration is implemented for the PSP Go target:
 the coordinator resolves the launch root, loads external font assets, opens
 bounded EPUB chapters into the semantic/incremental layout path, restores
 visible offsets, persists debounced progress/bookmarks, and uses the shared
-TATE viewport. Host checks cover the platform-neutral layers. A PSPdev build
-and real PSP Go smoke pass remain environment-dependent and are not claimed by
-this repository state.
+TATE viewport. Host checks cover the platform-neutral layers. The official
+arm64 PSPdev toolchain is installed and `make` produces a valid MIPS
+`EBOOT.PBP`.
+
+The rendering slice now includes a PSP-safe inline image cache with bounded
+decode/scaling, negative-result caching, texture eviction, alt-text fallback,
+and logical-coordinate TATE composition. TATE content uses a 272x480 logical
+page with 18-pixel top/bottom UI reservations and 24-pixel text margins; the
+old fixed landscape line path is retained only as a compatibility fallback.
+The packaged EBOOT boots and renders the library in PPSSPP 1.20.4. A true
+chapter-inline-image fixture, reliable emulator reader/TATE interaction, and a
+real PSP Go smoke pass remain pending and are not claimed by this repository
+state.

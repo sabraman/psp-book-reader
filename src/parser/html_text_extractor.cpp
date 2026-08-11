@@ -37,11 +37,6 @@ bool Decode(const std::string &text, std::size_t index, uint32_t *codepoint,
   *length = count;
   return true;
 }
-bool IsWhitespace(uint32_t codepoint) {
-  return codepoint == ' ' || codepoint == '\t' || codepoint == '\r' ||
-         codepoint == '\n' || codepoint == '\f' || codepoint == 0xA0u;
-}
-
 bool BreakAnywhere(uint32_t codepoint) {
   return (codepoint >= 0x2E80u && codepoint <= 0x9FFFu) ||
          (codepoint >= 0x3040u && codepoint <= 0x30FFu) ||
@@ -75,6 +70,11 @@ TextStyle BlockStyle(const document::DocumentBlock &block) {
 
 HtmlTextExtractor::HtmlTextExtractor() {}
 HtmlTextExtractor::~HtmlTextExtractor() {}
+
+bool HtmlTextExtractor::IsWhitespace(uint32_t codepoint) {
+  return codepoint == ' ' || codepoint == '\t' || codepoint == '\r' ||
+         codepoint == '\n' || codepoint == '\f' || codepoint == 0xA0u;
+}
 
 bool HtmlTextExtractor::ExtractDocument(const char *html,
                                         document::Document *document,

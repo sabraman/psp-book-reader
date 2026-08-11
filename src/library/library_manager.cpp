@@ -281,8 +281,13 @@ bool LibraryManager::ScanDirectory(const std::string &path,
 
 void LibraryManager::LoadThumbnail(SDL_Renderer *renderer, int index) {
   if (!renderer || index < 0 || index >= (int)books.size() ||
-      books[index].thumbnail)
+      books[index].thumbnail || books[index].thumbnailAttempted)
     return;
+
+  // A failed cover is a stable per-entry result until the entry is evicted.
+  // Without this guard the library's render loop retries the same oversized or
+  // malformed image every frame, creating log/CPU churn on the PSP.
+  books[index].thumbnailAttempted = true;
 
   // DebugLogger::Log("Loading thumbnail for: %s",
   // books[index].filename.c_str());
@@ -310,13 +315,15 @@ void LibraryManager::LoadThumbnail(SDL_Renderer *renderer, int index) {
 }
 
 void LibraryManager::UnloadThumbnail(int index) {
-  if (index < 0 || index >= (int)books.size() || !books[index].thumbnail)
+  if (index < 0 || index >= (int)books.size())
     return;
 
-  SDL_DestroyTexture(books[index].thumbnail);
+  if (books[index].thumbnail)
+    SDL_DestroyTexture(books[index].thumbnail);
   books[index].thumbnail = nullptr;
   books[index].thumbW = 0;
   books[index].thumbH = 0;
+  books[index].thumbnailAttempted = false;
 }
 
 SDL_Texture *LibraryManager::CreateThumbnail(SDL_Renderer *renderer,

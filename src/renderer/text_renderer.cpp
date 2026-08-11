@@ -269,16 +269,15 @@ void TextRenderer::RenderText(const char *text, int x, int y, uint32_t color,
   RenderTextWithKey(text, GetCacheKey(text, style), x, y, color, style, angle);
 }
 
-void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
-                                     int y, uint32_t color, TextStyle style,
-                                     float angle) {
+TextRenderer::CachedTexture *TextRenderer::GetOrCreateCachedTexture(
+    const char *text, uint64_t key, TextStyle style) {
   if (!renderer || !IsRenderableText(text))
-    return;
+    return nullptr;
 
   TTF_Font *font = SelectFont(text, style);
 
   if (!font)
-    return;
+    return nullptr;
 
   CachedTexture *cached = nullptr;
 
@@ -306,19 +305,19 @@ void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
     SDL_Color white = {255, 255, 255, 255};
     SDL_Surface *surface = TTF_RenderUTF8_Blended(font, text, white);
     if (!surface)
-      return;
+      return nullptr;
 
     if (!IsSafeSurface(surface, kMaxTextSurfaceWidth,
                        kMaxTextSurfaceHeight, kMaxTextSurfaceBytes)) {
       DebugLogger::Log("Rejected oversized text surface");
       SDL_FreeSurface(surface);
-      return;
+      return nullptr;
     }
 
     SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
     if (!texture) {
       SDL_FreeSurface(surface);
-      return;
+      return nullptr;
     }
 
     int textureW = 0;
@@ -330,7 +329,7 @@ void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
       DebugLogger::Log("Rejected invalid text texture: %s", SDL_GetError());
       SDL_DestroyTexture(texture);
       SDL_FreeSurface(surface);
-      return;
+      return nullptr;
     }
 
     lruList.push_back(key);
@@ -340,6 +339,16 @@ void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
     cached = &cache[key];
     SDL_FreeSurface(surface);
   }
+
+  return cached;
+}
+
+void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
+                                     int y, uint32_t color, TextStyle style,
+                                     float angle) {
+  CachedTexture *cached = GetOrCreateCachedTexture(text, key, style);
+  if (!cached)
+    return;
 
   uint8_t r = (color >> 0) & 0xFF;
   uint8_t g = (color >> 8) & 0xFF;
@@ -357,6 +366,40 @@ void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
   } else {
     SDL_RenderCopy(renderer, cached->texture, NULL, &dstRect);
   }
+}
+
+void TextRenderer::RenderTextInLogicalViewport(const char *text, uint64_t key,
+                                               int x, int y, uint32_t color,
+                                               TextStyle style) {
+  CachedTexture *cached = GetOrCreateCachedTexture(text, key, style);
+  if (!cached)
+    return;
+
+  uint8_t r = (color >> 0) & 0xFF;
+  uint8_t g = (color >> 8) & 0xFF;
+  uint8_t b = (color >> 16) & 0xFF;
+  uint8_t a = (color >> 24) & 0xFF;
+  SDL_SetTextureColorMod(cached->texture, r, g, b);
+  SDL_SetTextureAlphaMod(cached->texture, a);
+
+  if (!viewport.IsTate()) {
+    SDL_Rect destination = {x, y, cached->w, cached->h};
+    SDL_RenderCopy(renderer, cached->texture, nullptr, &destination);
+    return;
+  }
+
+  // Transform the logical bounding box to find its physical center, then
+  // rotate the untransformed texture once around that center. Passing the
+  // already-swapped physical rectangle as SDL's pre-rotation destination would
+  // scale non-square glyph runs twice in TATE mode.
+  const ViewportRect logical = {x, y, cached->w, cached->h};
+  const ViewportRect physical = viewport.TransformRect(logical);
+  const int centerX = physical.x + physical.width / 2;
+  const int centerY = physical.y + physical.height / 2;
+  SDL_Rect destination = {centerX - cached->w / 2, centerY - cached->h / 2,
+                          cached->w, cached->h};
+  SDL_RenderCopyEx(renderer, cached->texture, nullptr, &destination, 90.0,
+                   nullptr, SDL_FLIP_NONE);
 }
 
 void TextRenderer::RenderTextCentered(const char *text, int y, uint32_t color,

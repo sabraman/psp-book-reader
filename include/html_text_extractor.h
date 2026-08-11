@@ -4,6 +4,8 @@
 #include "text_renderer.h"
 #include "xhtml_parser.h"
 
+#include <cstdint>
+
 // Simple HTML-to-text extractor for EPUB chapters with style detection
 // Bounded for the PSP Go runtime and reusable in host tests.
 
@@ -23,5 +25,5 @@ public:
                            document::ParseOptions());
 
 private:
-  bool IsWhitespace(char c);
+  bool IsWhitespace(uint32_t codepoint);
 };

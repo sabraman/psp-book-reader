@@ -5,6 +5,7 @@
 #include "epub_reader.h"
 #include "html_text_extractor.h"
 #include "input_handler.h"
+#include "inline_image_cache.h"
 #include "layout_engine.h"
 #include "library_manager.h"
 #include "app_paths.h"
@@ -83,6 +84,7 @@ static std::vector<int> pageLineStarts; // line index for each page
 static int currentPageIdx = 0;
 static bool showStatusOverlay = false;
 static CoverRenderer coverRenderer;
+static InlineImageCache inlineImageCache;
 static document::Document currentDocument;
 static layout::IncrementalLayout incrementalLayout;
 static layout::Config incrementalLayoutConfig;
@@ -230,6 +232,10 @@ public:
 private:
   TextRenderer &renderer_;
 };
+
+int ReaderContentTop() { return isRotated ? 18 : layoutStartY; }
+
+int ReaderContentBottom() { return isRotated ? 18 : 25; }
 
 std::string ArchiveParentPath(const std::string &path) {
   const std::size_t slash = path.find_last_of('/');
@@ -383,7 +389,8 @@ layout::Config MakeIncrementalLayoutConfig() {
   // Leave room for the reader header/footer used by the existing SDL shell;
   // the incremental builder still owns the actual line/page boundaries.
   config.viewportHeight = std::max(
-      1, viewport.Height() - layoutStartY - 25 + 2 * layoutMargin);
+      1, viewport.Height() - ReaderContentTop() - ReaderContentBottom() +
+             2 * layoutMargin);
   config.tate = viewport.IsTate();
   config.marginPx = layoutMargin;
   config.fontScale = readerFontScale;
@@ -961,6 +968,10 @@ int main(int argc, char *argv[]) {
           // DebugLogger::Log("Opening book: %s",
           //                  books[libSelection].filename.c_str());
           if (reader.Open(books[libSelection].filename.c_str())) {
+            // Inline image paths are only unique within the active EPUB.
+            // Drop the previous book's textures before the new archive is
+            // used, while retaining them across ordinary page turns/reflow.
+            inlineImageCache.Clear();
             // DebugLogger::Log("Book opened successfully");
             currentState = STATE_READER;
             currentChapter = -1;
@@ -1384,8 +1395,97 @@ int main(int argc, char *argv[]) {
             currentPageIdx + 1 < static_cast<int>(pageLineStarts.size())
                 ? pageLineStarts[currentPageIdx + 1]
                 : totalLines;
+        const layout::Page *layoutPage = nullptr;
+        if (useIncrementalLayout && currentPageIdx >= 0 &&
+            currentPageIdx < static_cast<int>(incrementalLayout.Pages().size()))
+          layoutPage = &incrementalLayout.Pages()[currentPageIdx];
+        if (isRotated && layoutPage) {
+          // TATE must render from the logical layout placements. The old
+          // compatibility path positioned every line from a fixed landscape
+          // step, which both wasted the portrait height and could clip long
+          // runs after a reflow.
+          const int layoutYOffset =
+              ReaderContentTop() - incrementalLayoutConfig.marginPx;
+          for (std::size_t lineIndex = 0;
+               lineIndex < layoutPage->lines.size(); ++lineIndex) {
+            const layout::Line &line = layoutPage->lines[lineIndex];
+            for (std::size_t imageIndex = 0; imageIndex < line.images.size();
+                 ++imageIndex) {
+              const layout::PositionedImage &positioned =
+                  line.images[imageIndex];
+              const SDL_Rect imageRect = {
+                  positioned.x, positioned.y + layoutYOffset, positioned.width,
+                  positioned.height};
+              if (!inlineImageCache.Draw(sdlRenderer, reader, positioned.image,
+                                         viewport, imageRect)) {
+                std::string fallback = "[Image";
+                if (!positioned.image.alt.empty()) {
+                  fallback += ": ";
+                  fallback += positioned.image.alt;
+                }
+                fallback += "]";
+                const uint64_t key = renderer.GetCacheKey(
+                    fallback.c_str(), TextStyle::SMALL);
+                renderer.RenderTextInLogicalViewport(
+                    fallback.c_str(), key, positioned.x,
+                    positioned.y + layoutYOffset, themeColors.dimmed,
+                    TextStyle::SMALL);
+              }
+            }
+            for (std::size_t textIndex = 0; textIndex < line.text.size();
+                 ++textIndex) {
+              const layout::PositionedText &positioned = line.text[textIndex];
+              if (positioned.text.empty())
+                continue;
+              const TextStyle style =
+                  RendererStyleForDocumentStyle(positioned.style);
+              int textX = positioned.x;
+              if (line.text.size() == 1 && style != TextStyle::NORMAL &&
+                  style != TextStyle::SMALL)
+                textX = std::max(0, (viewport.Width() - positioned.width) / 2);
+              const uint64_t key =
+                  renderer.GetCacheKey(positioned.text.c_str(), style);
+              const uint32_t color = style == TextStyle::NORMAL
+                                         ? themeColors.text
+                                         : themeColors.heading;
+              renderer.RenderTextInLogicalViewport(
+                  positioned.text.c_str(), key, textX,
+                  positioned.y + layoutYOffset, color, style);
+            }
+          }
+        } else {
         for (int i = 0; pageStartLine + i < pageEndLine; i++) {
           const LineInfo &li = chapterLines[pageStartLine + i];
+          const layout::Line *layoutLine =
+              layoutPage && i < static_cast<int>(layoutPage->lines.size())
+                  ? &layoutPage->lines[static_cast<std::size_t>(i)]
+                  : nullptr;
+          bool renderedInlineImage = false;
+          if (layoutLine && !layoutLine->images.empty()) {
+            for (std::size_t imageIndex = 0;
+                 imageIndex < layoutLine->images.size(); ++imageIndex) {
+              const layout::PositionedImage &positioned =
+                  layoutLine->images[imageIndex];
+              // Layout coordinates reserve the reader header/footer around a
+              // logical content viewport. Translate them into the existing
+              // SDL reader coordinates without changing pagination anchors.
+              const int imageY = positioned.y + ReaderContentTop() -
+                                 incrementalLayoutConfig.marginPx;
+              const SDL_Rect imageRect = {positioned.x, imageY, positioned.width,
+                                          positioned.height};
+              if (inlineImageCache.Draw(sdlRenderer, reader, positioned.image,
+                                        viewport, imageRect))
+                renderedInlineImage = true;
+            }
+          }
+
+          // The legacy line is an alt-text placeholder for image-only layout
+          // lines. Replace it only after the texture was safely decoded;
+          // failed/unsupported images remain readable through that fallback.
+          if (renderedInlineImage && layoutLine &&
+              layoutLine->text.empty())
+            continue;
+
           TextStyle s = li.style;
           const char *txt = li.text;
           uint64_t key = li.cacheKey;
@@ -1398,7 +1498,7 @@ int main(int argc, char *argv[]) {
           if (s == TextStyle::NORMAL) {
             if (isRotated)
               renderer.RenderTextWithKey(
-                  txt, key, SCREEN_WIDTH - (layoutStartY + i * stepY),
+                  txt, key, SCREEN_WIDTH - (ReaderContentTop() + i * stepY),
                   layoutMargin, themeColors.text, s, 90.0f);
             else
               renderer.RenderTextWithKey(txt, key, layoutMargin,
@@ -1407,13 +1507,14 @@ int main(int argc, char *argv[]) {
           } else {
             if (isRotated)
               renderer.RenderTextCenteredWithKey(txt, key,
-                                                 (layoutStartY + i * stepY),
+                                                 (ReaderContentTop() + i * stepY),
                                                  themeColors.heading, s, 90.0f);
             else
               renderer.RenderTextCenteredWithKey(txt, key,
                                                  layoutStartY + i * stepY,
                                                  themeColors.heading, s, 0.0f);
           }
+        }
         }
       }
 
@@ -1670,6 +1771,7 @@ int main(int argc, char *argv[]) {
   } // End while(running)
 
   DebugLogger::Log("App exiting, shutting down systems...");
+  inlineImageCache.Clear();
   renderer.Shutdown();
   reader.Close();
   SettingsManager::Get().Save();

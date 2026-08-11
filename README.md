@@ -68,9 +68,20 @@ The project requires the following libraries in the PSP toolchain:
 
 ### Building
 
-1.  Configure the **PSPdev** toolchain.
-2.  Install dependencies via the toolchain package manager (e.g., `psp-pacman`).
-3.  Execute `make` in the repository root.
+1.  Install the official PSPdev SDK for your host. On Apple Silicon, the
+    current arm64 archive is available from the
+    [PSPdev releases](https://github.com/pspdev/pspdev/releases); extract it as
+    `$HOME/pspdev` and export `PSPDEV="$HOME/pspdev"` with
+    `PATH="$PATH:$PSPDEV/bin"`.
+2.  Install the PSP-side libraries with the toolchain package manager:
+
+    ```sh
+    psp-pacman -S --needed sdl2 sdl2-ttf sdl2-image freetype2 harfbuzz \
+      bzip2 libpng jpeg
+    ```
+
+3.  Execute `make` in the repository root. `make host-tests` runs the
+    platform-independent checks without requiring PSPdev.
 
 The resulting `EBOOT.PBP` will be located in the root directory.
 
@@ -80,6 +91,15 @@ layout, geometry, input, and persistence checks can be run with:
 ```sh
 make host-tests
 ```
+
+To create the PSP Go transfer archive after building:
+
+```sh
+make package-psp-go
+```
+
+The archive is written to `dist/PSP-BookReader-Go.zip`; copy its
+`PSP-BookReader` folder to `PSP/GAME/` on the PSP Go.
 
 ## Technical Implementation Details ("Development Hacks")
 

@@ -25,7 +25,10 @@ The target currently provides a single SDL/PSP loop with:
 - metadata and cover extraction through miniz and pugixml;
 - chapter selection and basic XHTML-to-word extraction;
 - incremental word-to-line layout with a fixed-size working set;
+- semantic document blocks/runs with bounded image placement metadata;
 - SDL2_ttf text rendering with Inter and Droid Sans Fallback;
+- bounded SDL_image decode/scaling with negative-result caching and LRU texture
+  eviction;
 - Night, Sepia, and Light themes;
 - font scale, margin, spacing, and status-overlay settings;
 - landscape and experimental TATE rendering;
@@ -36,35 +39,36 @@ The target currently provides a single SDL/PSP loop with:
 The implementation is concentrated in `src/core/main.cpp` (1,130 lines), with
 small parser, renderer, input, library, and persistence helpers.
 
-## Baseline build and artifacts
+## Build and artifacts
 
-The host has CMake, CTest, Clang, and Docker installed, but no PSPdev toolchain:
+The host is Apple Silicon macOS with Homebrew, CMake, CTest, and the official
+arm64 PSPdev prebuilt SDK installed at the user toolchain prefix. The shell
+profile exports `PSPDEV` and adds its `bin` directory to `PATH`. The verified
+cross compiler is PSPdev GCC 15.2.0, and `psp-config --pspdev-path` resolves to
+the installed SDK.
 
-```text
-make
-make: psp-config: Command not found
-Makefile:19: /lib/build.mak: No such file or directory
-```
+The PSP-side libraries required by the current Makefile are installed through
+`psp-pacman`: SDL2 2.32.10, SDL2_image 2.8.12, SDL2_ttf 2.24.0, FreeType 2.11,
+HarfBuzz 8.5, bzip2, libpng, and jpeg.
 
-The Docker daemon is not running, so a PSP build cannot be reproduced in this
-environment yet. This is a toolchain blocker, not evidence that the target
-source builds successfully.
+Validation on 2026-08-11:
 
-Existing artifacts were not cleaned or replaced:
-
-| Artifact | Observation |
+| Command/artifact | Result |
 | --- | --- |
-| `EBOOT.PBP` | 5,705,036 bytes; existing PBP artifact preserved |
-| `PSP-BookReader.elf` | 8,185,604-byte MIPS ELF with debug information |
-| `PSP-BookReader-v1.1.0.zip` | tracked but stale/incomplete relative to current assets |
-| `fonts/Inter-Regular.ttf` | 411,640 bytes |
-| `fonts/DroidSansFallback.ttf` | 3,939,852 bytes |
+| `make` | PSPdev build passed; produces `EBOOT.PBP` |
+| `make host-tests` | 4/4 CTest targets passed |
+| `make package-psp-go` | `dist/PSP-BookReader-Go.zip` created |
+| `EBOOT.PBP` | 5,897,164 bytes |
+| `PSP-BookReader.elf` | 8,415,468-byte MIPS ELF with debug information |
+| PPSSPP 1.20.4 smoke | Packaged EBOOT booted; one Cyrillic book was scanned and its cover/title rendered |
+| PSP Go hardware smoke test | Not run; no device is attached |
 
-The current Makefile declares `fonts/Inter-Regular.ttf` as EBOOT ADATA while
-the runtime opens relative filesystem paths. The release ZIP includes Inter
-twice, omits Droid Sans Fallback, and also omits the icon, PARAM.SFO, and sample
-books. The migration will choose one canonical external-font packaging policy,
-measure it on the PSP Go, and make release contents match runtime requirements.
+The package uses one canonical external-font policy: both required fonts sit
+beside the EBOOT under `fonts/`, and the runtime resolves them from the
+launch-root. The transfer archive includes the EBOOT, icon, both fonts,
+`books/`, and installation instructions. The PPSSPP check covered boot and
+library/cover rendering; desktop input did not provide a reliable reader/TATE
+interaction, so that visual check and hardware behavior remain unclaimed.
 
 ## Existing fixtures
 
@@ -79,9 +83,10 @@ checks:
 - `books/old-epub-without-images.epub`
 - the long Unicode-named Cyrillic EPUB
 
-Small synthetic EPUBs will cover malformed paths, missing metadata, bad ZIP
-entries, invalid UTF-8, CSS precedence, anchors, and oversized images without
-adding copyrighted books.
+The current image fixtures primarily exercise cover loading. Small synthetic
+EPUBs will cover malformed paths, missing metadata, bad ZIP entries, invalid
+UTF-8, CSS precedence, anchors, true chapter-inline images, and oversized
+images without adding copyrighted books.
 
 ## CrossPoint decisions
 
@@ -120,25 +125,23 @@ offline EPUB reader is stable.
 
 ## Prioritized risks
 
-1. The PSPdev build path is not reproducible on the current host.
-2. Runtime paths assume the current working directory and are not launch-root
-   aware.
+1. PSP Go hardware smoke coverage and memory measurements are still pending.
+2. Relative image/document href resolution still needs broader fixture coverage
+   beyond the cache's canonical path normalization.
 3. The EPUB parser extracts attacker-controlled sizes without a general output
-   limit and does not normalize internal paths safely.
+   limit.
 4. The HTML extractor is byte-oriented and loses semantic styling, entities,
    anchors, images, and script-aware Unicode behavior.
 5. `main.cpp` owns input consumption, state transitions, layout, rendering,
    persistence, and power policy in one loop.
-6. `InputHandler` consumes edge latches, so aliases such as `NextPage()` and
-   `CirclePressed()` can compete for the same physical event.
-7. TATE rendering uses scattered hard-coded transforms instead of one viewport
-   model.
+6. Legacy reader UI paths still contain scattered hard-coded TATE status/menu
+   transforms even though page content now uses the shared viewport model.
 8. Raw C++ structs and delimiter-separated cache lines are not versioned or
    crash-safe.
 9. Whole-chapter buffers, fixed word/line arrays, font duplication, and live
    thumbnails need explicit budgets and eviction.
-10. The current release package does not contain the runtime assets it claims
-    to need.
+10. The bounded inline renderer now exists, but true chapter-image visual
+    coverage and PSP Go memory telemetry are still pending.
 
 ## Migration milestones
 
