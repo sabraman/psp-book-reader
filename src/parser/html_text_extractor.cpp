@@ -1,136 +1,183 @@
 #include "html_text_extractor.h"
-#include "debug_logger.h"
+
 #include <cctype>
 #include <cstring>
-#include <strings.h>
+#include <string>
+
+namespace {
+
+bool Decode(const std::string &text, std::size_t index, uint32_t *codepoint,
+            std::size_t *length) {
+  if (!codepoint || !length || index >= text.size())
+    return false;
+  const unsigned char first = static_cast<unsigned char>(text[index]);
+  std::size_t count = 1;
+  uint32_t value = first;
+  if (first >= 0xC2u && first <= 0xDFu) {
+    count = 2;
+    value = first & 0x1Fu;
+  } else if (first >= 0xE0u && first <= 0xEFu) {
+    count = 3;
+    value = first & 0x0Fu;
+  } else if (first >= 0xF0u && first <= 0xF4u) {
+    count = 4;
+    value = first & 0x07u;
+  } else if (first > 0x7Fu) {
+    return false;
+  }
+  if (index + count > text.size())
+    return false;
+  for (std::size_t i = 1; i < count; ++i) {
+    const unsigned char part = static_cast<unsigned char>(text[index + i]);
+    if ((part & 0xC0u) != 0x80u)
+      return false;
+    value = (value << 6) | (part & 0x3Fu);
+  }
+  *codepoint = value;
+  *length = count;
+  return true;
+}
+bool IsWhitespace(uint32_t codepoint) {
+  return codepoint == ' ' || codepoint == '\t' || codepoint == '\r' ||
+         codepoint == '\n' || codepoint == '\f' || codepoint == 0xA0u;
+}
+
+bool BreakAnywhere(uint32_t codepoint) {
+  return (codepoint >= 0x2E80u && codepoint <= 0x9FFFu) ||
+         (codepoint >= 0x3040u && codepoint <= 0x30FFu) ||
+         (codepoint >= 0xAC00u && codepoint <= 0xD7AFu) ||
+         (codepoint >= 0x0E00u && codepoint <= 0x0E7Fu) ||
+         codepoint == 0x200Bu;
+}
+
+bool IsCombiningMark(uint32_t codepoint) {
+  return (codepoint >= 0x300u && codepoint <= 0x36Fu) ||
+         (codepoint >= 0x1AB0u && codepoint <= 0x1AFFu) ||
+         (codepoint >= 0x1DC0u && codepoint <= 0x1DFFu) ||
+         (codepoint >= 0x20D0u && codepoint <= 0x20FFu) ||
+         (codepoint >= 0xFE20u && codepoint <= 0xFE2Fu);
+}
+
+TextStyle BlockStyle(const document::DocumentBlock &block) {
+  switch (block.kind) {
+  case document::BlockKind::HEADING:
+    if (block.headingLevel <= 1)
+      return TextStyle::H1;
+    if (block.headingLevel == 2)
+      return TextStyle::H2;
+    return TextStyle::H3;
+  default:
+    return TextStyle::NORMAL;
+  }
+}
+
+} // namespace
 
 HtmlTextExtractor::HtmlTextExtractor() {}
-
 HtmlTextExtractor::~HtmlTextExtractor() {}
 
-bool HtmlTextExtractor::IsWhitespace(char c) {
-  return (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+bool HtmlTextExtractor::ExtractDocument(const char *html,
+                                        document::Document *document,
+                                        const document::ParseOptions &options) {
+  if (!html || !document)
+    return false;
+  document::XhtmlParser parser;
+  return parser.Parse(std::string(html), document, options);
 }
 
 int HtmlTextExtractor::ExtractWords(const char *html, char **words,
                                     TextStyle *styles, int *wordLens,
                                     int maxWords, char *wordBuffer,
                                     int bufferSize) {
-  if (!html || !words || !styles || !wordLens || maxWords == 0 || !wordBuffer ||
-      bufferSize == 0)
+  if (!html || !words || !styles || !wordLens || maxWords <= 0 ||
+      !wordBuffer || bufferSize <= 1)
+    return 0;
+
+  document::Document document;
+  document::ParseOptions options;
+  options.maxInputBytes = static_cast<std::size_t>(bufferSize) * 16u;
+  if (!ExtractDocument(html, &document, options))
     return 0;
 
   int wordCount = 0;
   int bufferPos = 0;
-  bool inTag = false;
-  bool inScript = false;
-  bool inStyle = false;
-  TextStyle currentStyle = TextStyle::NORMAL;
-
-  char currentWord[256];
-  int currentWordLen = 0;
-
-  auto commitWord = [&]() {
-    if (currentWordLen > 0 && wordCount < maxWords) {
-      currentWord[currentWordLen] = '\0';
-      if (bufferPos + currentWordLen + 1 < bufferSize) {
-        strcpy(wordBuffer + bufferPos, currentWord);
-        words[wordCount] = wordBuffer + bufferPos;
-        styles[wordCount] = currentStyle;
-        wordLens[wordCount] = currentWordLen;
-        wordCount++;
-        bufferPos += currentWordLen + 1;
-      }
-      currentWordLen = 0;
-    }
+  auto pushWord = [&](const std::string &word, TextStyle style) {
+    if (word.empty() || wordCount >= maxWords)
+      return;
+    if (word.size() + 1 > static_cast<std::size_t>(bufferSize - bufferPos))
+      return;
+    std::memcpy(wordBuffer + bufferPos, word.data(), word.size());
+    wordBuffer[bufferPos + static_cast<int>(word.size())] = '\0';
+    words[wordCount] = wordBuffer + bufferPos;
+    styles[wordCount] = style;
+    wordLens[wordCount] = static_cast<int>(word.size());
+    ++wordCount;
+    bufferPos += static_cast<int>(word.size()) + 1;
   };
-
   auto pushNewline = [&]() {
-    if (wordCount < maxWords && bufferPos + 2 < bufferSize) {
-      strcpy(wordBuffer + bufferPos, "\n");
-      words[wordCount] = wordBuffer + bufferPos;
-      styles[wordCount] = TextStyle::NORMAL; // Newlines are style-neutral
-      wordLens[wordCount] = 1;
-      wordCount++;
-      bufferPos += 2;
-    }
+    if (wordCount == 0 || words[wordCount - 1][0] == '\n')
+      return;
+    pushWord("\n", TextStyle::NORMAL);
   };
 
-  for (int i = 0; html[i] && wordCount < maxWords; i++) {
-    char c = html[i];
-
-    if (c == '<') {
-      commitWord();
-      inTag = true;
-
-      const char *t = &html[i + 1];
-      if (*t == '/') {
-        // Closing tags
-        t++;
-        if (t[0] == 'h' || t[0] == 'H') {
-          if (t[1] >= '1' && t[1] <= '3') {
-            currentStyle = TextStyle::NORMAL;
-            pushNewline();
-          }
-        } else if (strncasecmp(t, "script", 6) == 0) {
-          inScript = false;
-        } else if (strncasecmp(t, "style", 5) == 0) {
-          inStyle = false;
-        }
-      } else {
-        // Opening tags
-        if (t[0] == 'h' || t[0] == 'H') {
-          if (t[1] == '1') {
-            currentStyle = TextStyle::H1;
-            pushNewline();
-          } else if (t[1] == '2') {
-            currentStyle = TextStyle::H2;
-            pushNewline();
-          } else if (t[1] == '3') {
-            currentStyle = TextStyle::H3;
-            pushNewline();
-          }
-        } else if (t[0] == 'p' || t[0] == 'P' ||
-                   (t[0] == 'b' && (t[1] == 'r' || t[1] == 'R')) ||
-                   (t[0] == 'd' && (t[1] == 'i' || t[1] == 'I'))) {
-          // Basic check for p, br, div
-          pushNewline();
-        } else if (strncasecmp(t, "script", 6) == 0) {
-          inScript = true;
-        } else if (strncasecmp(t, "style", 5) == 0) {
-          inStyle = true;
-        }
-      }
-    } else if (c == '>') {
-      inTag = false;
-    } else if (!inTag && !inScript && !inStyle) {
-      unsigned char uc = (unsigned char)c;
-      // Check for CJK start byte (roughly 0xE0 - 0xEF for common CJK)
-      if (uc >= 0xE0 && uc <= 0xEF) {
-        // Commit pending word first
-        commitWord();
-
-        // Capture the 3-byte char as a standalone "word"
-        if (html[i + 1] && html[i + 2]) {
-          currentWord[0] = c;
-          currentWord[1] = html[i + 1];
-          currentWord[2] = html[i + 2];
-          currentWordLen = 3;
-          commitWord(); // Commit this character immediately
-          i += 2;       // Skip next 2 bytes (loop adds 1 more)
-        }
-      } else if (IsWhitespace(c)) {
-        commitWord();
-      } else if (currentWordLen < 255) {
-        currentWord[currentWordLen++] = c;
-      }
+  for (std::size_t blockIndex = 0;
+       blockIndex < document.blocks.size() && wordCount < maxWords;
+       ++blockIndex) {
+    const document::DocumentBlock &block = document.blocks[blockIndex];
+    if (block.hidden)
+      continue;
+    if (block.kind == document::BlockKind::BREAK ||
+        block.kind == document::BlockKind::HORIZONTAL_RULE) {
+      pushNewline();
+      continue;
     }
+    if (block.kind == document::BlockKind::IMAGE) {
+      if (!block.image.alt.empty()) {
+        pushWord("[Image:", TextStyle::SMALL);
+        pushWord(block.image.alt, TextStyle::SMALL);
+        pushWord("]", TextStyle::SMALL);
+      }
+      pushNewline();
+      continue;
+    }
+
+    const TextStyle style = BlockStyle(block);
+    for (std::size_t runIndex = 0;
+         runIndex < block.runs.size() && wordCount < maxWords; ++runIndex) {
+      const document::TextRun &run = block.runs[runIndex];
+      std::string token;
+      auto flush = [&]() {
+        if (!token.empty()) {
+          pushWord(token, style);
+          token.clear();
+        }
+      };
+      for (std::size_t i = 0; i < run.text.size() && wordCount < maxWords;) {
+        uint32_t codepoint = 0;
+        std::size_t length = 0;
+        if (!Decode(run.text, i, &codepoint, &length)) {
+          codepoint = 0xFFFDu;
+          length = 1;
+        }
+        if (IsWhitespace(codepoint)) {
+          flush();
+        } else if (BreakAnywhere(codepoint)) {
+          flush();
+          pushWord(run.text.substr(i, length), style);
+        } else {
+          if (token.empty() || IsCombiningMark(codepoint))
+            token.append(run.text, i, length);
+          else
+            token.append(run.text, i, length);
+        }
+        i += length;
+      }
+      flush();
+    }
+    pushNewline();
   }
 
-  commitWord();
-  if (wordCount < maxWords) {
+  if (wordCount < maxWords)
     words[wordCount] = nullptr;
-  }
-  DebugLogger::Log("Extracted %d words", wordCount);
   return wordCount;
 }

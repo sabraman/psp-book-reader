@@ -22,6 +22,7 @@ public:
   ~LibraryManager();
 
   bool ScanDirectory(const std::string &path);
+  bool ScanDirectory(const std::string &path, const std::string &cachePath);
   void Clear();
 
   void LoadThumbnail(SDL_Renderer *renderer, int index);

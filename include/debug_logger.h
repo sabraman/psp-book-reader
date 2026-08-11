@@ -5,7 +5,7 @@
 
 class DebugLogger {
 public:
-  static void Init();
+  static void Init(const char *path = nullptr);
   static void Log(const char *format, ...);
   static void Close();
 

@@ -1,5 +1,17 @@
 # Release v1.9.0: The "Power Save" Update 🔋⚡
 
+## CrossPoint migration foundation
+
+- Added bounded EPUB 2/3 package, navigation, XHTML, CSS, and incremental
+  layout layers with host tests.
+- Added PSP Go-rooted `books/`, `fonts/`, and writable `data/` paths.
+- Added checksummed atomic settings/progress/bookmark records with legacy-file
+  migration and stable visible-offset positions.
+- Added square-button bookmarks, semantic image placeholders, TATE viewport
+  geometry, and bounded font/image/cache handling.
+- PSP Go is the primary target; a PSPdev build and hardware smoke test remain
+  required before claiming a release artifact is validated.
+
 This release introduces dynamic power management to significantly extend PSP battery life during reading sessions.
 
 ## Install

@@ -2,12 +2,174 @@
 #include "debug_logger.h"
 #include <SDL2/SDL_image.h>
 #include <algorithm>
+#include <climits>
+#include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fstream>
 #include <map>
+#include <limits>
 #include <sstream>
+#include <stdint.h>
 #include <sys/stat.h>
+
+namespace {
+
+const size_t kMaxEncodedImageBytes = 2 * 1024 * 1024;
+const int kMaxDecodedImageDimension = 4096;
+const size_t kMaxDecodedImageBytes = 2 * 1024 * 1024;
+const size_t kMaxCacheLineBytes = 16 * 1024;
+const size_t kMaxCachedBooks = 2048;
+
+bool IsSafeImageSurface(const SDL_Surface *surface) {
+  if (!surface || surface->w <= 0 || surface->h <= 0 || surface->pitch <= 0)
+    return false;
+  if (surface->w > kMaxDecodedImageDimension ||
+      surface->h > kMaxDecodedImageDimension)
+    return false;
+
+  const size_t pitch = static_cast<size_t>(surface->pitch);
+  const size_t height = static_cast<size_t>(surface->h);
+  if (height > kMaxDecodedImageBytes / pitch)
+    return false;
+  if (pitch * height > kMaxDecodedImageBytes)
+    return false;
+
+  if (surface->format && surface->format->BytesPerPixel > 0) {
+    const size_t bytesPerPixel =
+        static_cast<size_t>(surface->format->BytesPerPixel);
+    const size_t width = static_cast<size_t>(surface->w);
+    if (width > std::numeric_limits<size_t>::max() / bytesPerPixel)
+      return false;
+    if (width * bytesPerPixel > pitch)
+      return false;
+  }
+
+  return true;
+}
+
+bool CalculateFitDimensions(int sourceW, int sourceH, int maxW, int maxH,
+                            int *resultW, int *resultH) {
+  if (!resultW || !resultH || sourceW <= 0 || sourceH <= 0 || maxW <= 0 ||
+      maxH <= 0)
+    return false;
+
+  const uint64_t width = static_cast<uint64_t>(sourceW);
+  const uint64_t height = static_cast<uint64_t>(sourceH);
+  const uint64_t widthLimit = static_cast<uint64_t>(maxW) * height;
+  const uint64_t heightLimit = static_cast<uint64_t>(maxH) * width;
+
+  if (width <= static_cast<uint64_t>(maxW) &&
+      height <= static_cast<uint64_t>(maxH)) {
+    *resultW = sourceW;
+    *resultH = sourceH;
+    return true;
+  }
+
+  uint64_t fittedW = 0;
+  uint64_t fittedH = 0;
+  if (widthLimit <= heightLimit) {
+    fittedW = static_cast<uint64_t>(maxW);
+    fittedH = fittedW * height / width;
+  } else {
+    fittedH = static_cast<uint64_t>(maxH);
+    fittedW = fittedH * width / height;
+  }
+
+  if (fittedW == 0)
+    fittedW = 1;
+  if (fittedH == 0)
+    fittedH = 1;
+  if (fittedW > static_cast<uint64_t>(maxW) ||
+      fittedH > static_cast<uint64_t>(maxH) ||
+      fittedW > static_cast<uint64_t>(INT_MAX) ||
+      fittedH > static_cast<uint64_t>(INT_MAX))
+    return false;
+
+  *resultW = static_cast<int>(fittedW);
+  *resultH = static_cast<int>(fittedH);
+  return true;
+}
+
+bool ReadBoundedLine(std::istream &input, std::string *line) {
+  if (!line)
+    return false;
+
+  line->clear();
+  char character = '\0';
+  bool readAny = false;
+  while (input.get(character)) {
+    readAny = true;
+    if (character == '\n')
+      return true;
+    if (character == '\r')
+      continue;
+    if (line->size() >= kMaxCacheLineBytes) {
+      while (input.get(character) && character != '\n') {
+      }
+      return false;
+    }
+    line->push_back(character);
+  }
+  return readAny && !line->empty();
+}
+
+std::string EscapeCacheField(const std::string &value) {
+  std::string escaped;
+  escaped.reserve(value.size());
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    const char character = value[i];
+    if (character == '\\')
+      escaped += "\\\\";
+    else if (character == '|')
+      escaped += "\\|";
+    else if (character == '\n')
+      escaped += "\\n";
+    else if (character == '\r')
+      escaped += "\\r";
+    else
+      escaped.push_back(character);
+  }
+  return escaped;
+}
+
+bool SplitCacheLine(const std::string &line, std::vector<std::string> *fields) {
+  if (!fields)
+    return false;
+  fields->clear();
+  fields->push_back(std::string());
+  bool escaping = false;
+  for (std::size_t i = 0; i < line.size(); ++i) {
+    const char character = line[i];
+    if (escaping) {
+      if (character == 'n')
+        fields->back().push_back('\n');
+      else if (character == 'r')
+        fields->back().push_back('\r');
+      else if (character == '|' || character == '\\')
+        fields->back().push_back(character);
+      else {
+        fields->back().push_back('\\');
+        fields->back().push_back(character);
+      }
+      escaping = false;
+    } else if (character == '\\') {
+      escaping = true;
+    } else if (character == '|') {
+      if (fields->size() >= 3)
+        return false;
+      fields->push_back(std::string());
+    } else {
+      fields->back().push_back(character);
+    }
+  }
+  if (escaping)
+    fields->back().push_back('\\');
+  return fields->size() == 3;
+}
+
+} // namespace
 
 LibraryManager::LibraryManager() {}
 
@@ -23,20 +185,25 @@ void LibraryManager::Clear() {
 }
 
 bool LibraryManager::ScanDirectory(const std::string &path) {
+  return ScanDirectory(path, std::string());
+}
+
+bool LibraryManager::ScanDirectory(const std::string &path,
+                                   const std::string &cachePath) {
   Clear();
-  std::string cachePath = path + "/library.cache";
+  const std::string effectiveCachePath =
+      cachePath.empty() ? path + "/library.cache" : cachePath;
 
   // Load existing metadata from cache for faster scanning
   std::map<std::string, std::pair<std::string, std::string>> cacheMap;
-  std::ifstream cacheFile(cachePath);
+  std::ifstream cacheFile(effectiveCachePath.c_str(), std::ios::in | std::ios::binary);
   if (cacheFile.is_open()) {
     std::string line;
-    while (std::getline(cacheFile, line)) {
-      std::stringstream ss(line);
-      std::string fname, title, author;
-      if (std::getline(ss, fname, '|') && std::getline(ss, title, '|') &&
-          std::getline(ss, author)) {
-        cacheMap[fname] = {title, author};
+    while (ReadBoundedLine(cacheFile, &line)) {
+      std::vector<std::string> fields;
+      if (SplitCacheLine(line, &fields)) {
+        if (cacheMap.size() < kMaxCachedBooks)
+          cacheMap[fields[0]] = {fields[1], fields[2]};
       }
     }
     cacheFile.close();
@@ -51,6 +218,8 @@ bool LibraryManager::ScanDirectory(const std::string &path) {
   bool cacheDirty = false;
   struct dirent *entry;
   while ((entry = readdir(dir)) != nullptr) {
+    if (books.size() >= kMaxCachedBooks)
+      break;
     if (entry->d_name[0] == '.')
       continue;
 
@@ -104,33 +273,33 @@ bool LibraryManager::ScanDirectory(const std::string &path) {
   closedir(dir);
 
   if (cacheDirty) {
-    std::ofstream outFile(cachePath);
-    if (outFile.is_open()) {
-      for (const auto &book : books) {
-        outFile << book.filename << "|" << book.title << "|" << book.author
-                << "\n";
-      }
-      outFile.close();
-      // DebugLogger::Log("Library cache updated: %s", cachePath.c_str());
-    }
+    SaveCache(effectiveCachePath);
   }
 
   return !books.empty();
 }
 
 void LibraryManager::LoadThumbnail(SDL_Renderer *renderer, int index) {
-  if (index < 0 || index >= (int)books.size() || books[index].thumbnail)
+  if (!renderer || index < 0 || index >= (int)books.size() ||
+      books[index].thumbnail)
     return;
 
   // DebugLogger::Log("Loading thumbnail for: %s",
   // books[index].filename.c_str());
   EpubReader reader;
   if (reader.Open(books[index].filename.c_str())) {
-    books[index].thumbnail = CreateThumbnail(renderer, reader);
-    if (books[index].thumbnail) {
-      SDL_QueryTexture(books[index].thumbnail, nullptr, nullptr,
-                       &books[index].thumbW, &books[index].thumbH);
+    SDL_Texture *thumbnail = CreateThumbnail(renderer, reader);
+    if (thumbnail &&
+        SDL_QueryTexture(thumbnail, nullptr, nullptr, &books[index].thumbW,
+                         &books[index].thumbH) == 0 &&
+        books[index].thumbW > 0 && books[index].thumbH > 0 &&
+        books[index].thumbW <= 100 && books[index].thumbH <= 150) {
+      books[index].thumbnail = thumbnail;
     } else {
+      if (thumbnail)
+        SDL_DestroyTexture(thumbnail);
+      books[index].thumbW = 0;
+      books[index].thumbH = 0;
       DebugLogger::Log("Thumbnail creation failed for: %s",
                        books[index].filename.c_str());
     }
@@ -152,10 +321,19 @@ void LibraryManager::UnloadThumbnail(int index) {
 
 SDL_Texture *LibraryManager::CreateThumbnail(SDL_Renderer *renderer,
                                              EpubReader &reader) {
+  if (!renderer)
+    return nullptr;
+
   size_t size = 0;
   uint8_t *data = reader.LoadCover(&size);
   if (!data || size == 0)
     return nullptr;
+
+  if (size > kMaxEncodedImageBytes || size > static_cast<size_t>(INT_MAX)) {
+    DebugLogger::Log("Rejected oversized thumbnail data (%zu bytes)", size);
+    free(data);
+    return nullptr;
+  }
 
   SDL_RWops *rw = SDL_RWFromMem(data, size);
   if (!rw) {
@@ -171,34 +349,95 @@ SDL_Texture *LibraryManager::CreateThumbnail(SDL_Renderer *renderer,
     DebugLogger::Log("IMG_Load_RW error: %s", IMG_GetError());
     return nullptr;
   }
-  // DebugLogger::Log("CreateThumbnail: Decoded %dx%d", surface->w, surface->h);
+
+  if (!IsSafeImageSurface(surface)) {
+    DebugLogger::Log("Rejected unsafe decoded thumbnail surface (%dx%d)",
+                     surface->w, surface->h);
+    SDL_FreeSurface(surface);
+    return nullptr;
+  }
 
   // Target thumb size: ~100x150
   int tw = 100;
   int th = 150;
-  float scale = std::min((float)tw / surface->w, (float)th / surface->h);
-  int finalW = (int)(surface->w * scale);
-  int finalH = (int)(surface->h * scale);
+  int finalW = 0;
+  int finalH = 0;
+  if (!CalculateFitDimensions(surface->w, surface->h, tw, th, &finalW,
+                              &finalH)) {
+    DebugLogger::Log("Failed to calculate safe thumbnail dimensions");
+    SDL_FreeSurface(surface);
+    return nullptr;
+  }
 
   // DebugLogger::Log("CreateThumbnail: Scaling to %dx%d", finalW, finalH);
   SDL_Surface *scaled = SDL_CreateRGBSurface(0, finalW, finalH, 32, 0, 0, 0, 0);
   if (!scaled) {
-    DebugLogger::Log("SDL_CreateRGBSurface FAILED!");
+    DebugLogger::Log("SDL_CreateRGBSurface failed for thumbnail: %s",
+                     SDL_GetError());
     SDL_FreeSurface(surface);
     return nullptr;
   }
-  SDL_BlitScaled(surface, nullptr, scaled, nullptr);
+  if (!IsSafeImageSurface(scaled) ||
+      SDL_BlitScaled(surface, nullptr, scaled, nullptr) != 0) {
+    DebugLogger::Log("Failed to scale thumbnail: %s", SDL_GetError());
+    SDL_FreeSurface(scaled);
+    SDL_FreeSurface(surface);
+    return nullptr;
+  }
   SDL_FreeSurface(surface);
 
   // DebugLogger::Log("CreateThumbnail: Creating texture...");
   SDL_Texture *tex = SDL_CreateTextureFromSurface(renderer, scaled);
   SDL_FreeSurface(scaled);
 
-  if (tex) {
-    // DebugLogger::Log("CreateThumbnail: SUCCESS");
-  } else {
-    DebugLogger::Log("SDL_CreateTextureFromSurface FAILED!");
+  if (!tex) {
+    DebugLogger::Log("SDL_CreateTextureFromSurface failed: %s",
+                     SDL_GetError());
+    return nullptr;
   }
 
   return tex;
+}
+
+void LibraryManager::SaveCache(const std::string &path) {
+  if (path.empty())
+    return;
+
+  const std::string temporaryPath = path + ".tmp";
+  std::ofstream outFile(temporaryPath.c_str(),
+                        std::ios::out | std::ios::trunc | std::ios::binary);
+  if (!outFile.is_open()) {
+    DebugLogger::Log("Failed to open temporary library cache: %s",
+                     temporaryPath.c_str());
+    return;
+  }
+
+  bool writeOkay = true;
+  for (const auto &book : books) {
+    outFile << EscapeCacheField(book.filename) << "|"
+            << EscapeCacheField(book.title) << "|"
+            << EscapeCacheField(book.author) << "\n";
+    if (!outFile.good()) {
+      writeOkay = false;
+      break;
+    }
+  }
+
+  outFile.flush();
+  if (!outFile.good())
+    writeOkay = false;
+  outFile.close();
+  if (outFile.fail())
+    writeOkay = false;
+
+  if (!writeOkay) {
+    DebugLogger::Log("Failed to write library cache: %s", path.c_str());
+    remove(temporaryPath.c_str());
+    return;
+  }
+
+  if (rename(temporaryPath.c_str(), path.c_str()) != 0) {
+    DebugLogger::Log("Failed to replace library cache: %s", path.c_str());
+    remove(temporaryPath.c_str());
+  }
 }

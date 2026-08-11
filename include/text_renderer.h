@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common_types.h"
+#include "viewport.h"
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <iterator>
@@ -29,6 +30,11 @@ public:
   bool Initialize(SDL_Renderer *sdlRenderer);
   void Shutdown();
 
+  void SetViewportOrientation(ViewportOrientation orientation);
+
+  // An empty directory preserves the legacy relative "fonts/" lookup.  A
+  // resolved application font directory can be supplied before loading.
+  void SetFontAssetDirectory(const std::string &directory);
   bool LoadFont(float scale);
 
   void SetFontMode(FontMode mode);
@@ -57,7 +63,7 @@ public:
 
   void ClearCache();
   void ClearMetricsCache();
-  bool IsValid() const { return !fonts.empty(); }
+  bool IsValid() const { return !fonts.empty() || !fallbackFonts.empty(); }
 
   void SetTheme(Theme theme);
   const ThemeColors &GetThemeColors() const { return themeColors; }
@@ -67,6 +73,8 @@ private:
   SDL_Renderer *renderer;
   std::unordered_map<TextStyle, TTF_Font *> fonts;
   std::unordered_map<TextStyle, TTF_Font *> fallbackFonts;
+  std::string fontAssetDirectory;
+  Viewport viewport;
   float fontScale;
   FontMode currentMode;
 
@@ -88,6 +96,7 @@ private:
 
   void CleanupCache();
   void CloseFonts();
+  TTF_Font *SelectFont(const char *text, TextStyle style) const;
   // Use a combined hash of string + style for faster lookups
   // uint64_t GetCacheKey(const char *text, TextStyle style); // Moved to public
 

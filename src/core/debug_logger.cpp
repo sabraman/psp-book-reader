@@ -3,8 +3,10 @@
 
 FILE *DebugLogger::logFile = nullptr;
 
-void DebugLogger::Init() {
-  logFile = fopen("debug.log", "w");
+void DebugLogger::Init(const char *path) {
+  if (logFile)
+    Close();
+  logFile = fopen(path && path[0] ? path : "debug.log", "w");
   if (logFile) {
     fprintf(logFile, "=== PSP-BookReader Debug Log ===\n");
     fflush(logFile);

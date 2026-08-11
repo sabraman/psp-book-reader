@@ -1,10 +1,75 @@
 #include "text_renderer.h"
 #include "debug_logger.h"
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+
+namespace {
+
+const size_t kMaxRenderableTextBytes = 16 * 1024;
+const int kMaxTextSurfaceWidth = 2048;
+const int kMaxTextSurfaceHeight = 512;
+const size_t kMaxTextSurfaceBytes = 2 * 1024 * 1024;
+const float kDefaultFontScale = 1.0f;
+const float kMaxFontScale = 16.0f;
+
+bool IsRenderableText(const char *text) {
+  return text && text[0] != '\0' &&
+         strlen(text) <= kMaxRenderableTextBytes;
+}
+
+bool IsSafeSurface(const SDL_Surface *surface, int maxWidth, int maxHeight,
+                   size_t maxBytes) {
+  if (!surface || surface->w <= 0 || surface->h <= 0 || surface->pitch <= 0)
+    return false;
+  if (surface->w > maxWidth || surface->h > maxHeight)
+    return false;
+
+  const size_t pitch = static_cast<size_t>(surface->pitch);
+  const size_t height = static_cast<size_t>(surface->h);
+  if (height > maxBytes / pitch)
+    return false;
+
+  const size_t bytes = pitch * height;
+  if (bytes > maxBytes)
+    return false;
+
+  if (surface->format && surface->format->BytesPerPixel > 0) {
+    const size_t bytesPerPixel =
+        static_cast<size_t>(surface->format->BytesPerPixel);
+    const size_t width = static_cast<size_t>(surface->w);
+    if (width > std::numeric_limits<size_t>::max() / bytesPerPixel)
+      return false;
+    if (width * bytesPerPixel > pitch)
+      return false;
+  }
+
+  return true;
+}
+
+float SanitizeFontScale(float scale) {
+  if (!(scale > 0.0f))
+    return kDefaultFontScale;
+  if (scale > kMaxFontScale)
+    return kMaxFontScale;
+  return scale;
+}
+
+std::string JoinFontPath(const std::string &directory, const char *filename) {
+  if (directory.empty())
+    return std::string("fonts/") + filename;
+  if (directory[directory.size() - 1] == '/' ||
+      directory[directory.size() - 1] == '\\')
+    return directory + filename;
+  return directory + "/" + filename;
+}
+
+} // namespace
 
 TextRenderer::TextRenderer()
-    : renderer(nullptr), fontScale(1.0f), currentMode(FontMode::SMART) {}
+    : renderer(nullptr), viewport(ViewportOrientation::Landscape),
+      fontScale(kDefaultFontScale), currentMode(FontMode::SMART) {}
 
 TextRenderer::~TextRenderer() { Shutdown(); }
 
@@ -15,6 +80,10 @@ bool TextRenderer::Initialize(SDL_Renderer *sdlRenderer) {
     return false;
   }
   return true;
+}
+
+void TextRenderer::SetViewportOrientation(ViewportOrientation orientation) {
+  viewport.SetOrientation(orientation);
 }
 
 // Helper to check for CJK/Wide characters
@@ -61,6 +130,25 @@ void TextRenderer::CloseFonts() {
   fallbackFonts.clear();
 }
 
+void TextRenderer::SetFontAssetDirectory(const std::string &directory) {
+  if (fontAssetDirectory == directory)
+    return;
+
+  const bool wasLoaded = IsValid();
+  fontAssetDirectory = directory;
+  if (!wasLoaded)
+    return;
+
+  CloseFonts();
+  ClearCache();
+  ClearMetricsCache();
+  if (!LoadFont(fontScale)) {
+    DebugLogger::Log("Failed to reload fonts from: %s",
+                     fontAssetDirectory.empty() ? "fonts"
+                                                 : fontAssetDirectory.c_str());
+  }
+}
+
 void TextRenderer::CleanupCache() {
   for (auto &pair : cache) {
     if (pair.second.texture) {
@@ -87,29 +175,39 @@ void TextRenderer::SetFontMode(FontMode mode) {
 }
 
 bool TextRenderer::LoadFont(float scale) {
-  if (fontScale == scale && IsValid())
+  const float safeScale = SanitizeFontScale(scale);
+  if (fontScale == safeScale && IsValid())
     return true;
 
   CloseFonts();
   ClearCache();
   ClearMetricsCache();
 
-  fontScale = scale;
-  const char *primaryPath = "fonts/Inter-Regular.ttf";
-  const char *fallbackPath = "fonts/DroidSansFallback.ttf";
+  fontScale = safeScale;
+  const std::string primaryPath =
+      JoinFontPath(fontAssetDirectory, "Inter-Regular.ttf");
+  const std::string fallbackPath =
+      JoinFontPath(fontAssetDirectory, "DroidSansFallback.ttf");
 
   auto loadOne = [&](TextStyle style, int baseSize) {
-    int size = (int)(baseSize * fontScale);
+    const double scaledSize = static_cast<double>(baseSize) * fontScale;
+    int size = static_cast<int>(scaledSize);
     if (size < 8)
       size = 8;
+    if (size > 256)
+      size = 256;
 
-    fonts[style] = TTF_OpenFont(primaryPath, size);
-    if (!fonts[style]) {
+    TTF_Font *primary = TTF_OpenFont(primaryPath.c_str(), size);
+    if (primary) {
+      fonts[style] = primary;
+    } else {
       DebugLogger::Log("Failed loading primary font %d: %s", (int)style,
                        TTF_GetError());
     }
 
-    fallbackFonts[style] = TTF_OpenFont(fallbackPath, size);
+    TTF_Font *fallback = TTF_OpenFont(fallbackPath.c_str(), size);
+    if (fallback)
+      fallbackFonts[style] = fallback;
   };
 
   loadOne(TextStyle::NORMAL, 18);
@@ -119,7 +217,30 @@ bool TextRenderer::LoadFont(float scale) {
   loadOne(TextStyle::TITLE, 34);
   loadOne(TextStyle::SMALL, 14);
 
-  return !fonts.empty();
+  return !fonts.empty() || !fallbackFonts.empty();
+}
+
+TTF_Font *TextRenderer::SelectFont(const char *text, TextStyle style) const {
+  TTF_Font *primary = nullptr;
+  TTF_Font *fallback = nullptr;
+
+  std::unordered_map<TextStyle, TTF_Font *>::const_iterator primaryIt =
+      fonts.find(style);
+  if (primaryIt != fonts.end())
+    primary = primaryIt->second;
+
+  std::unordered_map<TextStyle, TTF_Font *>::const_iterator fallbackIt =
+      fallbackFonts.find(style);
+  if (fallbackIt != fallbackFonts.end())
+    fallback = fallbackIt->second;
+
+  if (currentMode == FontMode::INTER_ONLY)
+    return primary ? primary : fallback;
+  if (currentMode == FontMode::FALLBACK_ONLY)
+    return fallback ? fallback : primary;
+  if (HasWideChars(text) && fallback)
+    return fallback;
+  return primary ? primary : fallback;
 }
 
 uint64_t TextRenderer::GetCacheKey(const char *text, TextStyle style) {
@@ -128,10 +249,17 @@ uint64_t TextRenderer::GetCacheKey(const char *text, TextStyle style) {
   hash *= 1099511628211ULL;
   hash ^= (uint64_t)currentMode;
   hash *= 1099511628211ULL;
-  const unsigned char *u = (const unsigned char *)text;
-  while (*u) {
-    hash ^= *u++;
+  for (size_t i = 0; i < fontAssetDirectory.size(); ++i) {
+    hash ^= static_cast<uint64_t>(
+        static_cast<unsigned char>(fontAssetDirectory[i]));
     hash *= 1099511628211ULL;
+  }
+  if (text) {
+    const unsigned char *u = (const unsigned char *)text;
+    while (*u) {
+      hash ^= *u++;
+      hash *= 1099511628211ULL;
+    }
   }
   return hash;
 }
@@ -144,20 +272,10 @@ void TextRenderer::RenderText(const char *text, int x, int y, uint32_t color,
 void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
                                      int y, uint32_t color, TextStyle style,
                                      float angle) {
-  if (!renderer || !text || text[0] == '\0')
+  if (!renderer || !IsRenderableText(text))
     return;
 
-  TTF_Font *font = nullptr;
-  if (currentMode == FontMode::INTER_ONLY) {
-    font = fonts[style];
-  } else if (currentMode == FontMode::FALLBACK_ONLY) {
-    font = fallbackFonts[style] ? fallbackFonts[style] : fonts[style];
-  } else {
-    font = fonts[style];
-    if (HasWideChars(text) && fallbackFonts[style]) {
-      font = fallbackFonts[style];
-    }
-  }
+  TTF_Font *font = SelectFont(text, style);
 
   if (!font)
     return;
@@ -176,10 +294,13 @@ void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
     if (cache.size() >= MAX_CACHE_SIZE && !lruList.empty()) {
       uint64_t oldKey = lruList.front();
       lruList.pop_front();
-      if (cache[oldKey].texture) {
-        SDL_DestroyTexture(cache[oldKey].texture);
+      std::unordered_map<uint64_t, CachedTexture>::iterator oldIt =
+          cache.find(oldKey);
+      if (oldIt != cache.end()) {
+        if (oldIt->second.texture)
+          SDL_DestroyTexture(oldIt->second.texture);
+        cache.erase(oldIt);
       }
-      cache.erase(oldKey);
     }
 
     SDL_Color white = {255, 255, 255, 255};
@@ -187,14 +308,33 @@ void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
     if (!surface)
       return;
 
+    if (!IsSafeSurface(surface, kMaxTextSurfaceWidth,
+                       kMaxTextSurfaceHeight, kMaxTextSurfaceBytes)) {
+      DebugLogger::Log("Rejected oversized text surface");
+      SDL_FreeSurface(surface);
+      return;
+    }
+
     SDL_Texture *texture = SDL_CreateTextureFromSurface(renderer, surface);
     if (!texture) {
       SDL_FreeSurface(surface);
       return;
     }
 
+    int textureW = 0;
+    int textureH = 0;
+    if (SDL_QueryTexture(texture, nullptr, nullptr, &textureW, &textureH) !=
+            0 ||
+        textureW <= 0 || textureH <= 0 || textureW > kMaxTextSurfaceWidth ||
+        textureH > kMaxTextSurfaceHeight) {
+      DebugLogger::Log("Rejected invalid text texture: %s", SDL_GetError());
+      SDL_DestroyTexture(texture);
+      SDL_FreeSurface(surface);
+      return;
+    }
+
     lruList.push_back(key);
-    CachedTexture newEntry = {texture, surface->w, surface->h,
+    CachedTexture newEntry = {texture, textureW, textureH,
                               std::prev(lruList.end())};
     cache[key] = newEntry;
     cached = &cache[key];
@@ -230,10 +370,13 @@ void TextRenderer::RenderTextCenteredWithKey(const char *text, uint64_t key,
                                              TextStyle style, float angle) {
   int width = MeasureTextWidthWithKey(text, key, style);
   if (angle != 0.0f) {
-    int tx = (272 - width) / 2;
-    RenderTextWithKey(text, key, 480 - y, tx, color, style, angle);
+    Viewport rotatedViewport = viewport;
+    rotatedViewport.SetOrientation(ViewportOrientation::Tate);
+    int tx = (rotatedViewport.Width() - width) / 2;
+    RenderTextWithKey(text, key, rotatedViewport.PhysicalWidth() - y, tx,
+                      color, style, angle);
   } else {
-    int x = (480 - width) / 2;
+    int x = (viewport.Width() - width) / 2;
     RenderTextWithKey(text, key, x, y, color, style, 0.0f);
   }
 }
@@ -244,7 +387,7 @@ int TextRenderer::MeasureTextWidth(const char *text, TextStyle style) {
 
 int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
                                           TextStyle style) {
-  if (!text || text[0] == '\0')
+  if (!IsRenderableText(text))
     return 0;
 
   auto it = metricsCache.find(key);
@@ -256,23 +399,14 @@ int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
     return it->second.width;
   }
 
-  TTF_Font *font = nullptr;
-  if (currentMode == FontMode::INTER_ONLY) {
-    font = fonts[style];
-  } else if (currentMode == FontMode::FALLBACK_ONLY) {
-    font = fallbackFonts[style] ? fallbackFonts[style] : fonts[style];
-  } else {
-    font = fonts[style];
-    if (HasWideChars(text) && fallbackFonts[style]) {
-      font = fallbackFonts[style];
-    }
-  }
+  TTF_Font *font = SelectFont(text, style);
 
   if (!font)
     return 0;
 
   int w, h;
-  if (TTF_SizeUTF8(font, text, &w, &h) == 0) {
+  if (TTF_SizeUTF8(font, text, &w, &h) == 0 && w >= 0 && h >= 0 &&
+      w <= kMaxTextSurfaceWidth && h <= kMaxTextSurfaceHeight) {
     // Evict if metrics cache full
     if (metricsCache.size() >= MAX_METRICS_CACHE_SIZE &&
         !metricsLruList.empty()) {
@@ -289,7 +423,7 @@ int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
 }
 
 int TextRenderer::GetLineHeight(TextStyle style) {
-  TTF_Font *font = fonts[style];
+  TTF_Font *font = SelectFont(nullptr, style);
   if (!font)
     return 0;
   return TTF_FontHeight(font);

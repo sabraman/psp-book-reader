@@ -1,0 +1,376 @@
+#include "app_paths.h"
+#include "css_parser.h"
+#include "document_model.h"
+#include "layout_engine.h"
+#include "viewport.h"
+#include "xhtml_parser.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+
+namespace {
+
+class FakeMeasurer : public layout::TextMeasurer {
+public:
+  int Measure(const std::string &text,
+              const document::TextStyle &style) const override {
+    const int base = static_cast<int>(text.size()) * 8;
+    return std::max(1, base * style.fontScalePercent / 100);
+  }
+
+  int LineHeight(const document::TextStyle &style) const override {
+    return std::max(8, 16 * style.fontScalePercent / 100);
+  }
+};
+
+class WideGlyphMeasurer : public layout::TextMeasurer {
+public:
+  int Measure(const std::string &,
+              const document::TextStyle &) const override {
+    return 100;
+  }
+
+  int LineHeight(const document::TextStyle &) const override { return 8; }
+};
+
+
+void Expect(bool condition, const char *message) {
+  if (!condition) {
+    std::cerr << "FAIL: " << message << "\n";
+    std::exit(1);
+  }
+}
+
+void CompleteLayout(layout::IncrementalLayout *layout,
+                    const layout::TextMeasurer &measurer,
+                    std::size_t workBudget = 2) {
+  for (int i = 0; i < 1000 && !layout->IsComplete(); ++i)
+    layout->Step(measurer, workBudget);
+  Expect(layout->IsComplete(), "layout should finish within bounded work");
+}
+
+void ExpectNoEmptyPages(const layout::IncrementalLayout &layout) {
+  const std::vector<layout::Page> &pages = layout.Pages();
+  for (std::size_t i = 0; i < pages.size(); ++i) {
+    Expect(!pages[i].lines.empty(), "layout must not emit an empty page");
+    Expect(pages[i].visibleStart == pages[i].lines.front().visibleStart,
+           "page offset should come from its first line");
+    if (i > 0)
+      Expect(pages[i - 1].visibleStart <= pages[i].visibleStart,
+             "page visible offsets should remain ordered");
+    for (std::size_t j = 0; j < pages[i].lines.size(); ++j) {
+      const layout::Line &line = pages[i].lines[j];
+      Expect(!line.text.empty() || !line.images.empty(),
+             "layout must not emit an empty line");
+      if (!line.text.empty())
+        Expect(line.visibleStart == line.text.front().visibleOffset,
+               "text line offset should come from its first text item");
+      else
+        Expect(line.visibleStart == line.images.front().visibleOffset,
+               "image line offset should come from its image item");
+    }
+  }
+}
+
+void TestBareExecutableUsesFallback() {
+  const AppPaths paths = ResolveAppPaths("PSP-BookReader", "/app");
+  Expect(paths.root == "/app", "bare executable should use fallback root");
+  Expect(paths.books == "/app/books", "books path should be rooted");
+  Expect(paths.fonts == "/app/fonts", "fonts path should be rooted");
+  Expect(paths.settings == "/app/data/settings.bin",
+         "settings should live below data");
+  Expect(paths.bookmarks == "/app/data/bookmarks.bin",
+         "bookmarks should live below data");
+}
+
+void TestLaunchPathUsesExecutableParent() {
+  const AppPaths paths = ResolveAppPaths(
+      "ms0:/PSP/GAME/PSP-BookReader/EBOOT.PBP", "/wrong");
+  Expect(paths.root == "ms0:/PSP/GAME/PSP-BookReader",
+         "launch path parent should become application root");
+  Expect(paths.libraryCache ==
+             "ms0:/PSP/GAME/PSP-BookReader/data/library.cache",
+         "library cache should be inside data");
+}
+
+void TestJoiningDoesNotDuplicateSeparators() {
+  Expect(JoinAppPath("/app/", "books") == "/app/books",
+         "joining should avoid duplicate separators");
+  Expect(JoinAppPath("ms0:", "books") == "ms0:/books",
+         "PSP device roots should remain valid");
+}
+
+void TestViewportRoundTrip() {
+  Viewport viewport(ViewportOrientation::Tate);
+  Expect(viewport.Width() == 272 && viewport.Height() == 480,
+         "TATE should expose portrait logical dimensions");
+  const ViewportPoint logical = {20, 30};
+  const ViewportPoint physical = viewport.TransformPoint(logical);
+  const ViewportPoint roundTrip = viewport.InverseTransformPoint(physical);
+  Expect(roundTrip.x == logical.x && roundTrip.y == logical.y,
+         "TATE point transform should round-trip");
+}
+
+void TestCssCascade() {
+  css::Parser parser;
+  parser.Parse("p { font-size: 20px; color: #123456; }"
+               ".lead { font-style: italic; }"
+               "article p { text-align: center; }"
+               "#hidden { display: none; }");
+  css::Element current;
+  current.tag = "p";
+  current.id = "hidden";
+  current.classes.push_back("lead");
+  css::Element article;
+  article.tag = "article";
+  const css::ComputedStyle style = parser.Resolve(
+      current, std::vector<css::Element>(1, article), nullptr,
+      "font-weight: bold; text-align: right;");
+  Expect(style.displayNone, "ID display rule should apply");
+  Expect(style.text.italic && style.text.weight == 700,
+         "class and inline font rules should apply");
+  Expect(style.alignment == document::TextAlignment::RIGHT,
+         "inline style should override descendant alignment");
+  Expect(style.text.fontScalePercent > 100,
+         "absolute font size should be represented");
+}
+
+void TestXhtmlSemanticParsing() {
+  css::Parser stylesheet;
+  stylesheet.Parse("h1 { font-weight: bold; } .em { font-style: italic; }");
+  document::XhtmlParser parser;
+  document::Document book;
+  document::ParseOptions options;
+  options.stylesheet = &stylesheet;
+  options.contentBase = "OPS";
+  const bool parsed = parser.Parse(
+      "<h1 id='top'>Title &amp; тест</h1>"
+      "<p class='em'>Hello <em>world</em><br/>中文<img src='img/a.png' alt='cover'/></p>"
+      "<script>must not appear</script>",
+      &book, options);
+  Expect(parsed, "representative XHTML should parse");
+  Expect(book.blocks.size() >= 3, "semantic parser should emit blocks");
+  Expect(book.blocks[0].kind == document::BlockKind::HEADING,
+         "heading should remain a heading block");
+  Expect(book.blocks[0].anchor == "top", "block anchor should be retained");
+  bool sawImage = false;
+  bool sawBadScript = false;
+  for (std::size_t i = 0; i < book.blocks.size(); ++i) {
+    sawImage = sawImage || book.blocks[i].kind == document::BlockKind::IMAGE;
+    for (std::size_t j = 0; j < book.blocks[i].runs.size(); ++j)
+      sawBadScript = sawBadScript ||
+                     book.blocks[i].runs[j].text.find("must not") != std::string::npos;
+  }
+  Expect(sawImage, "image element should become a deferred image block");
+  Expect(!sawBadScript, "script content must not become visible text");
+  Expect(book.visibleTextLength > 0, "visible text offsets should be populated");
+
+  document::Document embeddedCssBook;
+  document::ParseOptions embeddedOptions;
+  Expect(parser.Parse(
+             "<style>.lead { font-style: italic; }</style>"
+             "<p class='lead'>styled</p><img src='wide.png' width='640' "
+             "height='480' alt='wide'/>",
+             &embeddedCssBook, embeddedOptions),
+         "embedded stylesheet should parse");
+  Expect(!embeddedCssBook.blocks.empty() &&
+             embeddedCssBook.blocks[0].runs.size() == 1 &&
+             embeddedCssBook.blocks[0].runs[0].style.italic,
+         "embedded CSS should apply to semantic runs");
+  Expect(embeddedCssBook.blocks.size() >= 2 &&
+             embeddedCssBook.blocks[1].image.widthPx == 640 &&
+             embeddedCssBook.blocks[1].image.heightPx == 480,
+         "image dimensions should be bounded and retained");
+}
+
+void TestIncrementalLayout() {
+  document::Document book;
+  document::DocumentBlock block;
+  block.kind = document::BlockKind::PARAGRAPH;
+  document::TextStyle style;
+  document::AppendTextRun(&book, &block,
+                          "A long paragraph that must wrap across several lines.",
+                          style);
+  book.blocks.push_back(block);
+  document::DocumentBlock image;
+  image.kind = document::BlockKind::IMAGE;
+  image.hasImage = true;
+  image.image.href = "OPS/img.png";
+  image.image.widthPx = 800;
+  image.image.heightPx = 400;
+  image.visibleStart = book.visibleTextLength;
+  book.blocks.push_back(image);
+
+  layout::IncrementalLayout layout;
+  layout.SetDocument(&book);
+  layout::Config config;
+  config.viewportWidth = 160;
+  config.viewportHeight = 120;
+  config.marginPx = 8;
+  layout.Reset(config);
+  FakeMeasurer measurer;
+  for (int i = 0; i < 100 && !layout.IsComplete(); ++i)
+    layout.Step(measurer, 2);
+  Expect(layout.IsComplete(), "layout should finish through bounded steps");
+  Expect(!layout.Pages().empty(), "layout should produce at least one page");
+  bool sawImage = false;
+  for (std::size_t i = 0; i < layout.Pages().size(); ++i)
+    for (std::size_t j = 0; j < layout.Pages()[i].lines.size(); ++j)
+      sawImage = sawImage || !layout.Pages()[i].lines[j].images.empty();
+  Expect(sawImage, "layout should place oversized images in a bounded box");
+}
+
+void TestLayoutRestoreKeepsDocumentOffsets() {
+  document::Document book;
+  document::DocumentBlock block;
+  block.kind = document::BlockKind::PARAGRAPH;
+  document::TextStyle style;
+  document::AppendTextRun(
+      &book, &block,
+      "First paragraph has enough words to make several reflow lines. "
+      "Second sentence keeps the restore target away from the beginning.",
+      style);
+  book.blocks.push_back(block);
+
+  layout::IncrementalLayout layout;
+  layout.SetDocument(&book);
+  layout::Config config;
+  config.viewportWidth = 88;
+  config.viewportHeight = 48;
+  config.marginPx = 4;
+  FakeMeasurer measurer;
+
+  layout.Reset(config, 12);
+  CompleteLayout(&layout, measurer, 1);
+  Expect(!layout.Pages().empty(), "restore test should produce pages");
+  Expect(layout.Pages().size() > 1,
+         "restore test should exercise multiple page boundaries");
+  Expect(layout.Pages().front().visibleStart == 0,
+         "restore target must not become the first page offset");
+  Expect(layout.CurrentVisibleOffset() == 12,
+         "reflow should report the requested restore offset");
+  const std::size_t targetPage = layout.PageForVisibleOffset(12);
+  Expect(targetPage < layout.Pages().size(),
+         "restore offset should resolve to a reflowed page");
+  Expect(layout.Pages()[targetPage].visibleStart <= 12,
+         "resolved restore page should not start after its target");
+  ExpectNoEmptyPages(layout);
+}
+
+void TestLayoutHandlesEmptyAndImageOnlyBlocks() {
+  document::Document book;
+  document::DocumentBlock empty;
+  empty.kind = document::BlockKind::PARAGRAPH;
+  book.blocks.push_back(empty);
+  document::DocumentBlock hidden;
+  hidden.kind = document::BlockKind::PARAGRAPH;
+  hidden.hidden = true;
+  book.blocks.push_back(hidden);
+  document::DocumentBlock hiddenImage;
+  hiddenImage.kind = document::BlockKind::IMAGE;
+  hiddenImage.hidden = true;
+  hiddenImage.image.widthPx = 64;
+  hiddenImage.image.heightPx = 64;
+  book.blocks.push_back(hiddenImage);
+  document::DocumentBlock image;
+  image.kind = document::BlockKind::IMAGE;
+  image.hasImage = true;
+  image.visibleStart = 0;
+  image.image.href = "OPS/only-image.png";
+  image.image.widthPx = 1000000000;
+  image.image.heightPx = 1000000000;
+  book.blocks.push_back(image);
+
+  layout::IncrementalLayout layout;
+  layout.SetDocument(&book);
+  layout::Config config;
+  config.viewportWidth = 96;
+  config.viewportHeight = 64;
+  config.marginPx = 4;
+  FakeMeasurer measurer;
+  layout.Reset(config);
+  CompleteLayout(&layout, measurer, 1);
+
+  Expect(layout.Pages().size() == 1,
+         "empty blocks around an image should not duplicate pages");
+  ExpectNoEmptyPages(layout);
+  Expect(layout.Pages()[0].lines.size() == 1,
+         "image-only content should emit one image line");
+  Expect(layout.Pages()[0].lines[0].images.size() == 1,
+         "image-only content should retain its image placement");
+
+  document::Document emptyBook;
+  layout.SetDocument(&emptyBook);
+  layout.Reset(config);
+  CompleteLayout(&layout, measurer, 1);
+  Expect(layout.Pages().empty(), "an empty document should have no pages");
+}
+
+void TestLayoutMakesProgressOnLongTokens() {
+  document::Document book;
+  document::DocumentBlock block;
+  block.kind = document::BlockKind::PARAGRAPH;
+  document::TextStyle style;
+  document::AppendTextRun(&book, &block, "abcdefghij", style);
+  book.blocks.push_back(block);
+
+  layout::IncrementalLayout layout;
+  layout.SetDocument(&book);
+  layout::Config config;
+  config.viewportWidth = 24;
+  config.viewportHeight = 32;
+  config.marginPx = 0;
+  FakeMeasurer measurer;
+  layout.Reset(config);
+  CompleteLayout(&layout, measurer, 1);
+  ExpectNoEmptyPages(layout);
+
+  std::string emitted;
+  uint32_t expectedOffset = 0;
+  for (std::size_t i = 0; i < layout.Pages().size(); ++i) {
+    for (std::size_t j = 0; j < layout.Pages()[i].lines.size(); ++j) {
+      const layout::Line &line = layout.Pages()[i].lines[j];
+      for (std::size_t k = 0; k < line.text.size(); ++k) {
+        Expect(line.text[k].visibleOffset == expectedOffset,
+               "split long-token pieces should retain sequential offsets");
+        emitted += line.text[k].text;
+        ++expectedOffset;
+      }
+    }
+  }
+  Expect(emitted == "abcdefghij",
+         "emergency long-token breaking must retain all text");
+
+  document::Document singleGlyphBook;
+  document::DocumentBlock singleGlyphBlock;
+  singleGlyphBlock.kind = document::BlockKind::PARAGRAPH;
+  document::AppendTextRun(&singleGlyphBook, &singleGlyphBlock, "x", style);
+  singleGlyphBook.blocks.push_back(singleGlyphBlock);
+  WideGlyphMeasurer wideMeasurer;
+  layout.SetDocument(&singleGlyphBook);
+  layout.Reset(config);
+  CompleteLayout(&layout, wideMeasurer, 1);
+  ExpectNoEmptyPages(layout);
+  Expect(layout.Pages().size() == 1 &&
+             layout.Pages()[0].lines[0].text.size() == 1,
+         "a single oversized codepoint should be emitted once");
+}
+
+} // namespace
+
+int main() {
+  TestBareExecutableUsesFallback();
+  TestLaunchPathUsesExecutableParent();
+  TestJoiningDoesNotDuplicateSeparators();
+  TestViewportRoundTrip();
+  TestCssCascade();
+  TestXhtmlSemanticParsing();
+  TestIncrementalLayout();
+  TestLayoutRestoreKeepsDocumentOffsets();
+  TestLayoutHandlesEmptyAndImageOnlyBlocks();
+  TestLayoutMakesProgressOnLongTokens();
+  std::cout << "host tests passed\n";
+  return 0;
+}

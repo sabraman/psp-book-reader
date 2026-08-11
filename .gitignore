@@ -4,6 +4,8 @@
 .vscode/
 
 # Build artifacts
+build-host/
+dist/
 *.o
 *.a
 *.elf
@@ -13,6 +15,7 @@ EBOOT.PBP
 
 # Runtime
 debug.log
+data/
 books/
 thumbs/
 *.bin

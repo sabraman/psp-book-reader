@@ -1,9 +1,11 @@
 #pragma once
 
+#include "document_model.h"
 #include "text_renderer.h"
+#include "xhtml_parser.h"
 
 // Simple HTML-to-text extractor for EPUB chapters with style detection
-// Optimized for PSP-1000 (32MB RAM)
+// Bounded for the PSP Go runtime and reusable in host tests.
 
 class HtmlTextExtractor {
 public:
@@ -15,6 +17,10 @@ public:
   int ExtractWords(const char *html, char **words, TextStyle *styles,
                    int *wordLens, int maxWords, char *wordBuffer,
                    int bufferSize);
+
+  bool ExtractDocument(const char *html, document::Document *document,
+                       const document::ParseOptions &options =
+                           document::ParseOptions());
 
 private:
   bool IsWhitespace(char c);

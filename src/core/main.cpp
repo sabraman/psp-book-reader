@@ -1,18 +1,24 @@
 #include "cover_renderer.h"
+#include "css_parser.h"
 #include "debug_logger.h"
+#include "document_model.h"
 #include "epub_reader.h"
 #include "html_text_extractor.h"
 #include "input_handler.h"
+#include "layout_engine.h"
 #include "library_manager.h"
+#include "app_paths.h"
 #include "power_utils.h"
 #include "settings_manager.h"
 #include "text_renderer.h"
+#include "viewport.h"
 #include <SDL2/SDL.h>
 
 static uint32_t lastInputTicks = 0;
 static PowerMode currentPowerMode = POWER_MODE_BALANCED;
 #include <SDL2/SDL_image.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +27,7 @@ static PowerMode currentPowerMode = POWER_MODE_BALANCED;
 #include <pspkernel.h>
 #include <psppower.h>
 #include <psprtc.h>
+#include <sys/stat.h>
 #include <string>
 #include <vector>
 
@@ -51,8 +58,10 @@ static int layoutStartY = 45;
 static LineInfo chapterLines[MAX_CHAPTER_LINES];
 static int totalLines = 0;
 static int currentLine = 0;
+static int currentChapter = -1;
 static float readerFontScale = 1.0f;
 static bool isRotated = false;
+static Viewport viewport(ViewportOrientation::Landscape);
 static bool showChapterMenu = false;
 static int linesPerPage = 10;
 static int menuSelection = 0;
@@ -70,9 +79,19 @@ struct LayoutState {
 } layoutState;
 
 static std::vector<int> pageAnchors; // wordIndex for start of each page
+static std::vector<int> pageLineStarts; // line index for each page
 static int currentPageIdx = 0;
 static bool showStatusOverlay = false;
 static CoverRenderer coverRenderer;
+static document::Document currentDocument;
+static layout::IncrementalLayout incrementalLayout;
+static layout::Config incrementalLayoutConfig;
+static bool useIncrementalLayout = false;
+static css::Parser chapterStylesheet;
+static std::string persistedBookPath;
+static int persistedChapter = -2;
+static int persistedWord = -1;
+static uint32_t bookmarkNoticeUntil = 0;
 
 static char *words[MAX_WORDS];
 static int wordLens[MAX_WORDS];
@@ -115,6 +134,347 @@ bool isRedundantMetadata(const char *text, const EpubMetadata &meta) {
   return false;
 }
 
+void ForgetPersistedPosition() {
+  persistedBookPath.clear();
+  persistedChapter = -2;
+  persistedWord = -1;
+}
+
+uint64_t BookContentIdentity(const std::string &path);
+
+void PersistReaderPosition(const std::vector<BookEntry> &books,
+                           int selectedBook) {
+  if (currentState != STATE_READER || currentChapter < 0 ||
+      selectedBook < 0 || selectedBook >= static_cast<int>(books.size()))
+    return;
+  // Do not overwrite a stored offset while the incremental builder is still
+  // locating that offset in the newly measured layout.
+  if (layoutState.targetWordIdx >= 0)
+    return;
+
+  int wordIndex = 0;
+  if (currentLine >= 0 && currentLine < totalLines)
+    wordIndex = chapterLines[currentLine].startWordIdx;
+  else if (currentPageIdx >= 0 &&
+           currentPageIdx < static_cast<int>(pageAnchors.size()))
+    wordIndex = pageAnchors[currentPageIdx];
+  if (wordIndex < 0)
+    wordIndex = 0;
+
+  const std::string &bookPath = books[selectedBook].filename;
+  const uint64_t contentIdentity = BookContentIdentity(bookPath);
+  if (persistedBookPath == bookPath && persistedChapter == currentChapter &&
+      persistedWord == wordIndex)
+    return;
+
+  if (SettingsManager::Get().SetProgressAt(
+          bookPath.c_str(), currentChapter, static_cast<uint32_t>(wordIndex),
+          nullptr, currentPageIdx, contentIdentity, SDL_GetTicks())) {
+    persistedBookPath = bookPath;
+    persistedChapter = currentChapter;
+    persistedWord = wordIndex;
+  }
+}
+
+TextStyle RendererStyleForDocumentStyle(const document::TextStyle &style) {
+  if (style.fontScalePercent >= 175)
+    return TextStyle::TITLE;
+  if (style.fontScalePercent >= 145)
+    return TextStyle::H1;
+  if (style.fontScalePercent >= 122)
+    return TextStyle::H2;
+  if (style.fontScalePercent >= 108 || style.weight >= 600)
+    return TextStyle::H3;
+  return TextStyle::NORMAL;
+}
+
+class SdlLayoutMeasurer : public layout::TextMeasurer {
+public:
+  explicit SdlLayoutMeasurer(TextRenderer &renderer) : renderer_(renderer) {}
+
+  int Measure(const std::string &text,
+              const document::TextStyle &style) const override {
+    const TextStyle renderStyle = RendererStyleForDocumentStyle(style);
+    int width = renderer_.MeasureTextWidth(text.c_str(), renderStyle);
+    const int basePercent = renderStyle == TextStyle::NORMAL
+                                ? 100
+                                : (renderStyle == TextStyle::H1
+                                       ? 145
+                                       : (renderStyle == TextStyle::H2 ? 122 :
+                                          (renderStyle == TextStyle::H3 ? 108 :
+                                                                          175)));
+    if (style.fontScalePercent != basePercent)
+      width = width * std::max(50, style.fontScalePercent) / basePercent;
+    return std::max(1, width);
+  }
+
+  int LineHeight(const document::TextStyle &style) const override {
+    const TextStyle renderStyle = RendererStyleForDocumentStyle(style);
+    int height = renderer_.GetLineHeight(renderStyle);
+    if (height <= 0)
+      height = 16;
+    const int basePercent = renderStyle == TextStyle::NORMAL
+                                ? 100
+                                : (renderStyle == TextStyle::H1
+                                       ? 145
+                                       : (renderStyle == TextStyle::H2 ? 122 :
+                                          (renderStyle == TextStyle::H3 ? 108 :
+                                                                          175)));
+    height = height * std::max(50, style.fontScalePercent) / basePercent;
+    height = static_cast<int>(height *
+                              std::max(0.8f, std::min(3.0f,
+                                                       style.lineHeight)));
+    return std::max(1, height);
+  }
+
+private:
+  TextRenderer &renderer_;
+};
+
+std::string ArchiveParentPath(const std::string &path) {
+  const std::size_t slash = path.find_last_of('/');
+  return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
+
+std::string LowerAscii(std::string value) {
+  for (std::size_t i = 0; i < value.size(); ++i)
+    value[i] = static_cast<char>(std::tolower(
+        static_cast<unsigned char>(value[i])));
+  return value;
+}
+
+std::string HtmlTagAttribute(const std::string &tag, const char *name) {
+  if (!name || !*name)
+    return std::string();
+  const std::string lowered = LowerAscii(tag);
+  const std::string wanted = LowerAscii(name);
+  std::size_t position = 0;
+  while ((position = lowered.find(wanted, position)) != std::string::npos) {
+    const bool validStart = position == 0 ||
+                            !(std::isalnum(static_cast<unsigned char>(
+                                lowered[position - 1])) ||
+                              lowered[position - 1] == '-' ||
+                              lowered[position - 1] == '_');
+    const std::size_t afterName = position + wanted.size();
+    const bool validEnd = afterName >= lowered.size() ||
+                          !(std::isalnum(static_cast<unsigned char>(
+                              lowered[afterName])) ||
+                            lowered[afterName] == '-' ||
+                            lowered[afterName] == '_');
+    if (!validStart || !validEnd) {
+      position = afterName;
+      continue;
+    }
+    std::size_t cursor = afterName;
+    while (cursor < tag.size() &&
+           std::isspace(static_cast<unsigned char>(tag[cursor])))
+      ++cursor;
+    if (cursor >= tag.size() || tag[cursor] != '=') {
+      position = afterName;
+      continue;
+    }
+    ++cursor;
+    while (cursor < tag.size() &&
+           std::isspace(static_cast<unsigned char>(tag[cursor])))
+      ++cursor;
+    if (cursor >= tag.size())
+      return std::string();
+    const char quote = (tag[cursor] == '\'' || tag[cursor] == '"')
+                           ? tag[cursor++]
+                           : '\0';
+    const std::size_t begin = cursor;
+    while (cursor < tag.size() &&
+           ((quote != '\0' && tag[cursor] != quote) ||
+            (quote == '\0' && !std::isspace(static_cast<unsigned char>(
+                                 tag[cursor])) &&
+                              tag[cursor] != '>')))
+      ++cursor;
+    return tag.substr(begin, std::min<std::size_t>(cursor - begin, 4096));
+  }
+  return std::string();
+}
+
+void LoadChapterStylesheet(EpubReader &reader, const std::string &chapterPath,
+                           const char *rawHtml, css::Parser *stylesheet) {
+  if (!stylesheet)
+    return;
+  *stylesheet = css::Parser();
+  if (!rawHtml || chapterPath.empty())
+    return;
+
+  const std::string html(rawHtml);
+  const std::string lowered = LowerAscii(html);
+  std::string combined;
+  std::size_t position = 0;
+  while (position < lowered.size()) {
+    const std::size_t open = lowered.find("<link", position);
+    if (open == std::string::npos)
+      break;
+    const std::size_t close = lowered.find('>', open + 5);
+    if (close == std::string::npos)
+      break;
+    const std::string tag = html.substr(open, close - open + 1);
+    const std::string rel = LowerAscii(HtmlTagAttribute(tag, "rel"));
+    const std::string href = HtmlTagAttribute(tag, "href");
+    if ((rel.find("stylesheet") != std::string::npos ||
+         (rel.empty() && href.size() >= 4 &&
+          LowerAscii(href.substr(href.size() - 4)) == ".css")) &&
+        !href.empty()) {
+      epub::ResolvedHref resolved;
+      if (epub::ResolveHref(chapterPath, href, &resolved)) {
+        size_t size = 0;
+        reader.ReadEntry(resolved.path.c_str(), nullptr, 0, &size);
+        if (size > 0 && size <= 64 * 1024 &&
+            combined.size() <= 128 * 1024 - size) {
+          std::vector<char> buffer(size + 1, '\0');
+          size_t reported = 0;
+          if (reader.ReadEntry(resolved.path.c_str(), buffer.data(), size,
+                               &reported) &&
+              reported == size) {
+            combined.append(buffer.data(), size);
+            combined.push_back('\n');
+          }
+        }
+      }
+    }
+    position = close + 1;
+  }
+  if (!combined.empty())
+    stylesheet->Parse(combined, 2048, 32);
+}
+
+bool SameBookPathForResume(const std::string &currentPath,
+                           const char *storedPath) {
+  if (!storedPath || storedPath[0] == '\0')
+    return false;
+  if (currentPath == storedPath)
+    return true;
+  const std::string stored(storedPath);
+  if (stored.size() >= 6 && stored.compare(0, 6, "books/") == 0 &&
+      currentPath.size() > stored.size() &&
+      currentPath.compare(currentPath.size() - stored.size(), stored.size(),
+                          stored) == 0 &&
+      currentPath[currentPath.size() - stored.size() - 1] == '/')
+    return true;
+  if (currentPath.size() >= 6 && currentPath.compare(0, 6, "books/") == 0 &&
+      stored.size() > currentPath.size() &&
+      stored.compare(stored.size() - currentPath.size(), currentPath.size(),
+                     currentPath) == 0 &&
+      stored[stored.size() - currentPath.size() - 1] == '/')
+    return true;
+  return false;
+}
+
+uint64_t BookContentIdentity(const std::string &path) {
+  struct stat information;
+  if (stat(path.c_str(), &information) != 0)
+    return 0;
+  uint64_t identity = 14695981039346656037ULL;
+  identity ^= static_cast<uint64_t>(information.st_size);
+  identity *= 1099511628211ULL;
+  identity ^= static_cast<uint64_t>(information.st_mtime);
+  identity *= 1099511628211ULL;
+  return identity == 0 ? 1 : identity;
+}
+
+layout::Config MakeIncrementalLayoutConfig() {
+  layout::Config config;
+  config.viewportWidth = viewport.Width();
+  // Leave room for the reader header/footer used by the existing SDL shell;
+  // the incremental builder still owns the actual line/page boundaries.
+  config.viewportHeight = std::max(
+      1, viewport.Height() - layoutStartY - 25 + 2 * layoutMargin);
+  config.tate = viewport.IsTate();
+  config.marginPx = layoutMargin;
+  config.fontScale = readerFontScale;
+  switch (SettingsManager::Get().GetSettings().spacing) {
+  case SpacingPreset::TIGHT:
+    config.lineSpacing = 1.15f;
+    config.paragraphSpacing = 0.2f;
+    break;
+  case SpacingPreset::LOOSE:
+    config.lineSpacing = 1.6f;
+    config.paragraphSpacing = 0.5f;
+    break;
+  case SpacingPreset::NORMAL:
+  default:
+    config.lineSpacing = 1.35f;
+    config.paragraphSpacing = 0.35f;
+    break;
+  }
+  return config;
+}
+
+void RebuildLegacyLinesFromIncrementalLayout() {
+  totalLines = 0;
+  pageAnchors.clear();
+  pageLineStarts.clear();
+
+  const std::vector<layout::Page> &pages = incrementalLayout.Pages();
+  for (std::size_t pageIndex = 0;
+       pageIndex < pages.size() && totalLines < MAX_CHAPTER_LINES;
+       ++pageIndex) {
+    const layout::Page &page = pages[pageIndex];
+    if (page.lines.empty())
+      continue;
+    pageAnchors.push_back(static_cast<int>(page.visibleStart));
+    pageLineStarts.push_back(totalLines);
+    for (std::size_t lineIndex = 0;
+         lineIndex < page.lines.size() && totalLines < MAX_CHAPTER_LINES;
+         ++lineIndex) {
+      const layout::Line &line = page.lines[lineIndex];
+      std::string text;
+      TextStyle style = TextStyle::NORMAL;
+      for (std::size_t textIndex = 0; textIndex < line.text.size();
+           ++textIndex) {
+        if (text.empty())
+          style = RendererStyleForDocumentStyle(line.text[textIndex].style);
+        text += line.text[textIndex].text;
+      }
+      for (std::size_t imageIndex = 0; imageIndex < line.images.size();
+           ++imageIndex) {
+        if (!text.empty())
+          text += " ";
+        text += "[Image";
+        if (!line.images[imageIndex].image.alt.empty()) {
+          text += ": ";
+          text += line.images[imageIndex].image.alt;
+        }
+        text += "]";
+        style = TextStyle::SMALL;
+      }
+      if (text.empty())
+        continue;
+      if (text.size() >= MAX_LINE_LEN)
+        text.resize(MAX_LINE_LEN - 1);
+      std::memset(&chapterLines[totalLines], 0, sizeof(LineInfo));
+      std::memcpy(chapterLines[totalLines].text, text.data(), text.size());
+      chapterLines[totalLines].text[text.size()] = '\0';
+      chapterLines[totalLines].style = style;
+      chapterLines[totalLines].startWordIdx =
+          static_cast<int>(line.visibleStart);
+      chapterLines[totalLines].cacheKey = 0;
+      ++totalLines;
+    }
+  }
+
+  if (pageLineStarts.empty() && totalLines > 0) {
+    pageLineStarts.push_back(0);
+    pageAnchors.push_back(0);
+  }
+  linesPerPage = pageLineStarts.size() > 1
+                     ? std::max(1, pageLineStarts[1] - pageLineStarts[0])
+                     : std::max(1, totalLines);
+  if (pageLineStarts.empty()) {
+    currentPageIdx = 0;
+    currentLine = 0;
+  } else {
+    currentPageIdx = std::min(
+        currentPageIdx, static_cast<int>(pageLineStarts.size()) - 1);
+    currentLine = pageLineStarts[currentPageIdx];
+  }
+}
+
 void resetLayout(int chapterIndex, EpubReader &reader,
                  HtmlTextExtractor &extractor) {
   if (chapterIndex < 0)
@@ -123,6 +483,32 @@ void resetLayout(int chapterIndex, EpubReader &reader,
   uint8_t *raw_data = reader.LoadChapter(chapterIndex);
   if (!raw_data)
     return;
+
+  useIncrementalLayout = false;
+  currentDocument.Clear();
+  document::ParseOptions documentOptions;
+  const EpubMetadata &chapterMetadata = reader.GetMetadata();
+  std::string chapterPath;
+  if (chapterIndex >= 0 &&
+      chapterIndex < static_cast<int>(chapterMetadata.spine.size())) {
+    const ChapterInfo &chapter = chapterMetadata.spine[chapterIndex];
+    chapterPath =
+        chapter.hrefPath.empty() ? std::string(chapter.href) : chapter.hrefPath;
+    documentOptions.contentBase = ArchiveParentPath(chapterPath);
+  }
+  LoadChapterStylesheet(reader, chapterPath,
+                        reinterpret_cast<const char *>(raw_data),
+                        &chapterStylesheet);
+  if (!chapterStylesheet.Rules().empty())
+    documentOptions.stylesheet = &chapterStylesheet;
+  if (extractor.ExtractDocument(reinterpret_cast<const char *>(raw_data),
+                                &currentDocument, documentOptions) &&
+      !currentDocument.blocks.empty()) {
+    incrementalLayoutConfig = MakeIncrementalLayoutConfig();
+    incrementalLayout.SetDocument(&currentDocument);
+    incrementalLayout.Reset(incrementalLayoutConfig, 0);
+    useIncrementalLayout = true;
+  }
 
   memset(wordBuffer, 0, WORD_BUFFER_SIZE);
   memset(words, 0, sizeof(words));
@@ -152,6 +538,9 @@ void resetLayout(int chapterIndex, EpubReader &reader,
   pageAnchors.clear();
   pageAnchors.reserve(512); // Pre-allocate to prevent heap churn
   pageAnchors.push_back(0); // Page 1 starts at word 0
+  pageLineStarts.clear();
+  pageLineStarts.reserve(512);
+  pageLineStarts.push_back(0);
 
   metadataCheck.checkedCount = 0;
   memset(metadataCheck.isRedundant, 0, sizeof(metadataCheck.isRedundant));
@@ -184,6 +573,17 @@ void reflowLayout() {
   currentPageIdx = 0;
   pageAnchors.clear();
   pageAnchors.push_back(0);
+  pageLineStarts.clear();
+  pageLineStarts.push_back(0);
+
+  if (useIncrementalLayout) {
+    incrementalLayoutConfig = MakeIncrementalLayoutConfig();
+    incrementalLayout.Reset(
+        incrementalLayoutConfig,
+        layoutState.targetWordIdx < 0
+            ? 0u
+            : static_cast<uint32_t>(layoutState.targetWordIdx));
+  }
 
   DebugLogger::Log("Reflow started: targetWord=%d", layoutState.targetWordIdx);
 }
@@ -193,10 +593,28 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
   if (layoutState.complete || layoutState.chapterIndex < 0)
     return true;
 
-  int maxWidth = isRotated ? (SCREEN_HEIGHT - 2 * layoutMargin)
-                           : (SCREEN_WIDTH - 2 * layoutMargin);
-  int availableHeight =
-      (isRotated ? SCREEN_WIDTH : SCREEN_HEIGHT) - layoutStartY - 25;
+  if (useIncrementalLayout) {
+    SdlLayoutMeasurer measurer(renderer);
+    incrementalLayout.Step(measurer, static_cast<std::size_t>(maxWords));
+    RebuildLegacyLinesFromIncrementalLayout();
+    layoutState.lineCount = totalLines;
+    layoutState.complete = incrementalLayout.IsComplete();
+
+    if (layoutState.targetWordIdx >= 0 &&
+        !incrementalLayout.Pages().empty() && layoutState.complete) {
+      const std::size_t page = incrementalLayout.PageForVisibleOffset(
+          static_cast<uint32_t>(layoutState.targetWordIdx), true);
+      if (page < pageLineStarts.size()) {
+        currentPageIdx = static_cast<int>(page);
+        currentLine = pageLineStarts[page];
+        layoutState.targetWordIdx = -1;
+      }
+    }
+    return layoutState.complete;
+  }
+
+  const int maxWidth = viewport.Width() - 2 * layoutMargin;
+  const int availableHeight = viewport.Height() - layoutStartY - 25;
   int baseHeight = renderer.GetLineHeight(TextStyle::NORMAL);
 
   float spacingMult = 1.35f;
@@ -316,6 +734,7 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
         // Pagination Tracking
         if (totalLines > 0 && totalLines % linesPerPage == 0) {
           pageAnchors.push_back(layoutState.wordIdx);
+          pageLineStarts.push_back(totalLines);
         }
       }
     }
@@ -335,14 +754,36 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
 
 int main(int argc, char *argv[]) {
   printf("PSP-BookReader: main() starting...\n");
-  DebugLogger::Init();
+  const AppPaths appPaths =
+      ResolveAppPaths(argc > 0 ? argv[0] : nullptr, ".");
+  // The package is read-only on some PSP setups, while the data directory is
+  // created on first launch. Ignore EEXIST; persistence will report a clear
+  // error later if the media is not writable.
+  mkdir(appPaths.data.c_str(), 0777);
+  const std::string logPath = JoinAppPath(appPaths.data, "debug.log");
+  DebugLogger::Init(logPath.c_str());
   DebugLogger::Log("App starting...");
+  SettingsManager::Get().ConfigurePaths(
+      appPaths.settings.c_str(), appPaths.progress.c_str(),
+      appPaths.bookmarks.c_str());
   SettingsManager::Get().Load();
   DebugLogger::Log("Settings Loaded");
 
   AppSettings &settings = SettingsManager::Get().GetSettings();
   readerFontScale = settings.fontScale;
   showStatusOverlay = settings.showStatus;
+  switch (settings.margin) {
+  case MarginPreset::NARROW:
+    layoutMargin = 10;
+    break;
+  case MarginPreset::WIDE:
+    layoutMargin = 40;
+    break;
+  case MarginPreset::NORMAL:
+  default:
+    layoutMargin = 24;
+    break;
+  }
   DebugLogger::Log("Font scale: %.1f, Themes: %d", readerFontScale,
                    (int)settings.theme);
 
@@ -372,6 +813,9 @@ int main(int argc, char *argv[]) {
   printf("Initializing TextRenderer...\n");
   TextRenderer renderer;
   renderer.Initialize(sdlRenderer);
+  renderer.SetViewportOrientation(viewport.Orientation());
+  renderer.SetFontAssetDirectory(appPaths.fonts);
+  renderer.SetTheme(settings.theme);
   printf("Loading fonts...\n");
   if (!renderer.LoadFont(1.0f)) {
     printf("CRITICAL: Failed to load fonts!\n");
@@ -382,7 +826,6 @@ int main(int argc, char *argv[]) {
 
   EpubReader reader;
   HtmlTextExtractor htmlExtractor;
-  int currentChapter = -1;
 
   InputHandler input;
   running = 1;
@@ -436,12 +879,19 @@ int main(int argc, char *argv[]) {
         // Return to Library
         if (currentChapter >= 0 && !books.empty() && libSelection >= 0 &&
             libSelection < (int)books.size()) {
-          int wordIdx = 0;
-          if (currentLine >= 0 && currentLine < totalLines) {
-            wordIdx = chapterLines[currentLine].startWordIdx;
+          PersistReaderPosition(books, libSelection);
+          if (layoutState.targetWordIdx < 0) {
+            int wordIdx = 0;
+            if (currentLine >= 0 && currentLine < totalLines) {
+              wordIdx = chapterLines[currentLine].startWordIdx;
+            }
+            SettingsManager::Get().SetProgressAt(
+                books[libSelection].filename.c_str(), currentChapter,
+                wordIdx < 0 ? 0u : static_cast<uint32_t>(wordIdx), nullptr,
+                currentPageIdx,
+                BookContentIdentity(books[libSelection].filename),
+                SDL_GetTicks());
           }
-          SettingsManager::Get().SaveProgress(
-              books[libSelection].filename.c_str(), currentChapter, wordIdx);
         }
         currentState = STATE_LIBRARY;
         renderer.SetFontMode(FontMode::SMART);
@@ -451,6 +901,8 @@ int main(int argc, char *argv[]) {
       } else if (currentState == STATE_SETTINGS) {
         currentState = previousState;
         SettingsManager::Get().Save();
+      } else if (currentState == STATE_LIBRARY) {
+        running = 0;
       }
     }
 
@@ -467,6 +919,12 @@ int main(int argc, char *argv[]) {
       }
     }
 
+    if (input.CirclePressed() && currentState == STATE_SETTINGS) {
+      currentState = previousState;
+      SettingsManager::Get().Save();
+      continue;
+    }
+
     if (input.Exit()) {
       // Handled
     }
@@ -480,7 +938,7 @@ int main(int argc, char *argv[]) {
         renderer.RenderTextCentered("SCANNING LIBRARY...", 120, 0xFFFFFFFF,
                                     TextStyle::H2);
         SDL_RenderPresent(sdlRenderer);
-        library.ScanDirectory("books");
+        library.ScanDirectory(appPaths.books, appPaths.libraryCache);
         isScanning = false;
         DebugLogger::Log("Library scanned. Count: %d",
                          (int)library.GetBooks().size());
@@ -506,18 +964,48 @@ int main(int argc, char *argv[]) {
             // DebugLogger::Log("Book opened successfully");
             currentState = STATE_READER;
             currentChapter = -1;
+            ForgetPersistedPosition();
             layoutState.complete = true;
             layoutState.chapterIndex = -1;
             renderer.LoadFont(readerFontScale);
             renderer.SetTheme(SettingsManager::Get().GetSettings().theme);
 
             // Resume Logic
-            const BookProgress &prog = SettingsManager::Get().GetProgress();
-            if (strcmp(prog.path, books[libSelection].filename.c_str()) == 0) {
-              currentChapter = prog.chapterIndex;
+            const storage::BookProgressRecord *storedProgress = nullptr;
+            const storage::ReaderStateStore &readerState =
+                SettingsManager::Get().GetReaderState();
+            const uint64_t contentIdentity =
+                BookContentIdentity(books[libSelection].filename);
+            for (std::size_t progressIndex = 0;
+                 progressIndex < readerState.ProgressCount();
+                 ++progressIndex) {
+              const storage::BookProgressRecord *candidate =
+                  readerState.ProgressAt(progressIndex);
+              if (candidate && SameBookPathForResume(
+                                   books[libSelection].filename,
+                                   candidate->bookPath) &&
+                  (contentIdentity == 0 || candidate->contentIdentity == 0 ||
+                   candidate->contentIdentity == contentIdentity)) {
+                storedProgress = candidate;
+                break;
+              }
+            }
+            const BookProgress &legacyProgress =
+                SettingsManager::Get().GetProgress();
+            if (storedProgress) {
+              currentChapter = storedProgress->position.chapterIndex;
               if (currentChapter >= 0) {
                 resetLayout(currentChapter, reader, htmlExtractor);
-                layoutState.targetWordIdx = prog.wordIndex;
+                layoutState.targetWordIdx =
+                    static_cast<int>(storedProgress->position.visibleOffset);
+                processLayout(reader, renderer, 1000);
+              }
+            } else if (SameBookPathForResume(books[libSelection].filename,
+                                              legacyProgress.path)) {
+              currentChapter = legacyProgress.chapterIndex;
+              if (currentChapter >= 0) {
+                resetLayout(currentChapter, reader, htmlExtractor);
+                layoutState.targetWordIdx = legacyProgress.wordIndex;
                 processLayout(reader, renderer, 1000);
               }
             }
@@ -672,6 +1160,15 @@ int main(int argc, char *argv[]) {
     } else if (currentState == STATE_READER) {
       // --- READER LOGIC ---
       const EpubMetadata &meta = reader.GetMetadata();
+      if (currentChapter >= static_cast<int>(meta.spine.size())) {
+        currentChapter = -1;
+        totalLines = 0;
+        currentLine = 0;
+        layoutState.chapterIndex = -1;
+        layoutState.complete = true;
+      }
+      if (meta.spine.empty())
+        showChapterMenu = false;
       // Background layout processing
       if (!layoutState.complete) {
         processLayout(reader, renderer,
@@ -701,6 +1198,8 @@ int main(int argc, char *argv[]) {
         }
         if (input.TrianglePressed())
           showChapterMenu = false;
+        if (input.CirclePressed())
+          showChapterMenu = false;
 
         // Return to Library with SELECT+START or similar?
         // User wants START for settings. Let's use TRIANGLE in Library or just
@@ -718,11 +1217,12 @@ int main(int argc, char *argv[]) {
             }
             currentLine = 0;
             renderer.ClearCache();
-          } else if (currentLine + linesPerPage < totalLines ||
+          } else if (currentPageIdx + 1 <
+                         static_cast<int>(pageLineStarts.size()) ||
                      !layoutState.complete) {
-            if (currentLine + linesPerPage < totalLines) {
-              currentLine += linesPerPage;
-              currentPageIdx++;
+            if (currentPageIdx + 1 < static_cast<int>(pageLineStarts.size())) {
+              ++currentPageIdx;
+              currentLine = pageLineStarts[currentPageIdx];
             } else {
               // Speed up layout if user is waiting
               processLayout(reader, renderer, 1000);
@@ -734,10 +1234,10 @@ int main(int argc, char *argv[]) {
           }
         }
         if (input.PrevPage()) {
-          if (currentLine >= linesPerPage) {
-            currentLine -= linesPerPage;
-            if (currentPageIdx > 0)
-              currentPageIdx--;
+          if (currentPageIdx > 0 &&
+              currentPageIdx < static_cast<int>(pageLineStarts.size())) {
+            --currentPageIdx;
+            currentLine = pageLineStarts[currentPageIdx];
           } else if (currentChapter > 0) {
             currentChapter--;
             resetLayout(currentChapter, reader, htmlExtractor);
@@ -745,9 +1245,12 @@ int main(int argc, char *argv[]) {
             if (currentChapter == 0 && totalLines == 0) {
               currentChapter = -1;
             } else {
-              currentLine = ((totalLines - 1) / linesPerPage) * linesPerPage;
-              if (currentLine < 0)
-                currentLine = 0;
+              currentPageIdx = pageLineStarts.empty()
+                                   ? 0
+                                   : static_cast<int>(pageLineStarts.size()) - 1;
+              currentLine = pageLineStarts.empty()
+                                ? 0
+                                : pageLineStarts[currentPageIdx];
             }
           } else if (currentChapter == 0) {
             currentChapter = -1;
@@ -755,8 +1258,31 @@ int main(int argc, char *argv[]) {
         }
         if (input.CirclePressed()) {
           isRotated = !isRotated;
+          viewport.SetOrientation(isRotated ? ViewportOrientation::Tate
+                                             : ViewportOrientation::Landscape);
+          renderer.SetViewportOrientation(viewport.Orientation());
           reflowLayout();
           renderer.ClearCache();
+        }
+        if (input.SquarePressed() && currentChapter >= 0 &&
+            libSelection >= 0 && libSelection < static_cast<int>(books.size())) {
+          int wordIndex = 0;
+          if (currentLine >= 0 && currentLine < totalLines)
+            wordIndex = chapterLines[currentLine].startWordIdx;
+          const char *label =
+              currentChapter < static_cast<int>(meta.spine.size())
+                  ? meta.spine[currentChapter].title
+                  : "Bookmark";
+          if (SettingsManager::Get().AddBookmarkAt(
+                  books[libSelection].filename.c_str(), currentChapter,
+                  wordIndex < 0 ? 0u : static_cast<uint32_t>(wordIndex),
+                  nullptr, label, nullptr, currentPageIdx,
+                  BookContentIdentity(books[libSelection].filename),
+                  SDL_GetTicks())) {
+            bookmarkNoticeUntil = SDL_GetTicks() + 1200;
+            DebugLogger::Log("Bookmark added: chapter=%d offset=%d",
+                             currentChapter, wordIndex);
+          }
         }
         if (input.TrianglePressed()) {
           showChapterMenu = true;
@@ -850,12 +1376,22 @@ int main(int argc, char *argv[]) {
         }
         int stepY = (int)(baseHeight * spacingMult);
 
-        for (int i = 0; i < linesPerPage && (currentLine + i) < totalLines;
-             i++) {
-          const LineInfo &li = chapterLines[currentLine + i];
+        int pageStartLine = currentLine;
+        if (currentPageIdx >= 0 &&
+            currentPageIdx < static_cast<int>(pageLineStarts.size()))
+          pageStartLine = pageLineStarts[currentPageIdx];
+        const int pageEndLine =
+            currentPageIdx + 1 < static_cast<int>(pageLineStarts.size())
+                ? pageLineStarts[currentPageIdx + 1]
+                : totalLines;
+        for (int i = 0; pageStartLine + i < pageEndLine; i++) {
+          const LineInfo &li = chapterLines[pageStartLine + i];
           TextStyle s = li.style;
           const char *txt = li.text;
           uint64_t key = li.cacheKey;
+
+          if (key == 0)
+            key = renderer.GetCacheKey(txt, s);
 
           if (!txt || txt[0] == '\0')
             continue;
@@ -917,6 +1453,15 @@ int main(int argc, char *argv[]) {
           renderer.RenderTextCentered(pageBuf, 247, 0xFF888888,
                                       TextStyle::SMALL, 0.0f);
         }
+      }
+
+      if (static_cast<int32_t>(SDL_GetTicks() - bookmarkNoticeUntil) < 0) {
+        if (isRotated)
+          renderer.RenderTextCentered("BOOKMARK SAVED", 215, 0xFFFFFFFF,
+                                      TextStyle::SMALL, 90.0f);
+        else
+          renderer.RenderTextCentered("BOOKMARK SAVED", 225, 0xFFFFFFFF,
+                                      TextStyle::SMALL, 0.0f);
       }
 
       if (showChapterMenu) {
@@ -1110,6 +1655,12 @@ int main(int argc, char *argv[]) {
 
     } // End if/else if chain
 
+    // Progress is keyed by the book path and debounced. This keeps the PSP Go
+    // responsive during page turns while still protecting the last position
+    // if the process exits unexpectedly.
+    PersistReaderPosition(library.GetBooks(), libSelection);
+    SettingsManager::Get().Tick(SDL_GetTicks());
+
     // --- COMMON PER-FRAME OUTPUT ---
     // Make sure we always present, regardless of state
     SDL_RenderPresent(sdlRenderer);
@@ -1122,6 +1673,7 @@ int main(int argc, char *argv[]) {
   renderer.Shutdown();
   reader.Close();
   SettingsManager::Get().Save();
+  DebugLogger::Close();
   if (joy)
     SDL_JoystickClose(joy);
   SDL_Quit();
