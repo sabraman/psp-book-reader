@@ -17,11 +17,14 @@
 //   7. diagnostics logs for malformed markup
 //   8. integration sanity (also covered by the --fuzz pass)
 //   9. font selection fallback (shared font_selection.h, issue #7)
+//   10. emphasis flags (extractor word flags, issue #10)
+//   11. line segment builder (shared line_segments.h, issue #10)
 
 #include "html_text_extractor.h"
 #include "debug_logger.h"
 #include "blank_line_layout.h"
 #include "font_selection.h"
+#include "line_segments.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -76,7 +79,7 @@ static std::vector<std::string> extract(const char *html) {
   static TextStyle styles[2048];
   static int lens[2048];
   static char buf[262144];
-  int n = ex.ExtractWords(html, words, styles, lens, 2048, buf,
+  int n = ex.ExtractWords(html, words, styles, lens, nullptr, 2048, buf,
                           (int)sizeof(buf));
   std::vector<std::string> out;
   for (int i = 0; i < n; i++)
@@ -123,7 +126,7 @@ static std::vector<TextStyle> extractStyles(const char *html) {
   static TextStyle styles[2048];
   static int lens[2048];
   static char buf[262144];
-  int n = ex.ExtractWords(html, words, styles, lens, 2048, buf,
+  int n = ex.ExtractWords(html, words, styles, lens, nullptr, 2048, buf,
                           (int)sizeof(buf));
   std::vector<TextStyle> out;
   for (int i = 0; i < n; i++)
@@ -156,6 +159,42 @@ static void expectWordStyle(const char *name, const char *html,
   }
 }
 
+// Asserts the WORD_FLAG_* bits produced for each word, encoded as
+// word:B / word:I / word:X (both) / word:- (none), newline words
+// as \n:- (newlines are emphasis-neutral).
+static void expectFlags(const char *name, const char *html,
+                        const char *want) {
+  HtmlTextExtractor ex;
+  static char *words[2048];
+  static TextStyle styles[2048];
+  static int lens[2048];
+  static unsigned char flags[2048];
+  static char buf[262144];
+  memset(flags, 0xFF, sizeof(flags)); // poison: unwritten entries must fail
+  int n = ex.ExtractWords(html, words, styles, lens, flags, 2048, buf,
+                          (int)sizeof(buf));
+  std::string s;
+  for (int i = 0; i < n; i++) {
+    if (i)
+      s += "|";
+    std::string w(words[i], lens[i]);
+    s += (w == "\n") ? "\\n" : w;
+    s += ":";
+    s += flags[i] == 3 ? "X"
+         : flags[i] == 2 ? "I"
+         : flags[i] == 1 ? "B"
+         : flags[i] == 0 ? "-"
+                         : "?";
+  }
+  if (s == want) {
+    passes++;
+    printf("PASS %s\n", name);
+  } else {
+    failures++;
+    printf("FAIL %s\n  got:  %s\n  want: %s\n", name, s.c_str(), want);
+  }
+}
+
 // Fixed-seed tag-soup fuzz: shakes out memory-safety bugs in the
 // hand-rolled scanner (meaningful under the ASan+UBSan build).
 static void fuzz(int iters) {
@@ -166,16 +205,42 @@ static void fuzz(int iters) {
   static char *words[2048];
   static TextStyle styles[2048];
   static int lens[2048];
+  static unsigned char flags[2048];
   static char buf[262144];
 
   DebugLogger::quiet = true; // keep the pass output readable
+  // Token-based generation half the time so emphasis/style paths
+  // (<b>/<strong>/<em>, style= spans, CJK) actually form; the
+  // char soup alone can never spell them.
+  static const char *tokens[] = {
+      "<b>", "</b>", "<i>", "</i>", "<strong>", "</strong>", "<em>",
+      "</em>", "<span style=\"font-weight:700\">",
+      "<span style='font-style:italic'>", "<span style=\"font-weight:bold\">",
+      "<span>", "</span>", "<p>", "</p>", "<h1>", "</h1>", "<br>",
+      "word ", "\xE4\xB8\xAD", "<span style=font-weight:bold>", "x "};
+  const int nTokens = (int)(sizeof(tokens) / sizeof(tokens[0]));
   for (int it = 0; it < iters; it++) {
-    seed = seed * 1103515245 + 12345;
-    int len = (seed >> 16) % 512;
     char html[513];
-    for (int j = 0; j < len; j++) {
+    int len = 0;
+    if (it % 2 == 0) {
       seed = seed * 1103515245 + 12345;
-      html[j] = alpha[(seed >> 16) % n];
+      int goal = (seed >> 16) % 480;
+      while (len < goal) {
+        seed = seed * 1103515245 + 12345;
+        const char *tok = tokens[(seed >> 16) % nTokens];
+        int tl = (int)strlen(tok);
+        if (len + tl >= 512)
+          break;
+        memcpy(html + len, tok, tl);
+        len += tl;
+      }
+    } else {
+      seed = seed * 1103515245 + 12345;
+      len = (seed >> 16) % 512;
+      for (int j = 0; j < len; j++) {
+        seed = seed * 1103515245 + 12345;
+        html[j] = alpha[(seed >> 16) % n];
+      }
     }
     html[len] = '\0';
 
@@ -183,7 +248,25 @@ static void fuzz(int iters) {
     int bufSize = (it % 4 == 0) ? 64 : (int)sizeof(buf);
     int maxWords = (it % 7 == 0) ? 3 : 2048;
 
-    ex.ExtractWords(html, words, styles, lens, maxWords, buf, bufSize);
+    memset(flags, 0xFF, sizeof(flags));
+    int got = ex.ExtractWords(html, words, styles, lens, flags, maxWords,
+                              buf, bufSize);
+    // Invariants: every returned word has flags within {0..3}
+    // (poison catches unwritten entries) and newlines are neutral.
+    for (int i = 0; i < got; i++) {
+      if (flags[i] > 3) {
+        failures++;
+        printf("FAIL fuzz flags invariant it=%d word=%d flags=%d\n", it,
+               i, (int)flags[i]);
+        break;
+      }
+      if (lens[i] == 1 && words[i] && words[i][0] == '\n' &&
+          flags[i] != 0) {
+        failures++;
+        printf("FAIL fuzz newline flags it=%d word=%d\n", it, i);
+        break;
+      }
+    }
   }
   DebugLogger::quiet = false;
   printf("fuzz done: %d iterations\n", iters);
@@ -197,6 +280,7 @@ struct TestLine {
   int startWordIdx;
   unsigned long long cacheKey;
   bool isBlank;
+  int segCount;
 };
 
 static void layoutTests() {
@@ -205,10 +289,12 @@ static void layoutTests() {
   // A fresh run of 2 emits exactly one blank slot with the contract fields.
   {
     TestLine slots[4] = {};
+    slots[0].segCount = 99; // poison: blank-line writer must zero it
     auto r = LayoutNewlineRun(7, 2, 0, 4, 10, false, -1, 9, slots);
     check("run of 2 emits one blank", r.emitted && r.newTotalLines == 1);
     check("blank slot has empty text and isBlank set",
-          slots[0].text[0] == '\0' && slots[0].isBlank);
+          slots[0].text[0] == '\0' && slots[0].isBlank &&
+              slots[0].segCount == 0);
     check("blank slot style/start/cache contract",
           slots[0].style == TextStyle::NORMAL && slots[0].startWordIdx == 7 &&
               slots[0].cacheKey == 0);
@@ -494,6 +580,402 @@ static void fontSelectionTests() {
           ResolveFontPath(overCapBase, "Inter-Regular.ttf", &TestExists) ==
               "fonts/Inter-Regular.ttf");
   }
+
+  // Cache-hash flag separation: dropping flags from the hash would
+  // silently reuse regular textures/metrics for bold text.
+  {
+    uint64_t k0 = FontCacheHash("hello", TextStyle::NORMAL,
+                                FontMode::SMART, 0);
+    uint64_t k1 = FontCacheHash("hello", TextStyle::NORMAL,
+                                FontMode::SMART, 1);
+    uint64_t k2 = FontCacheHash("hello", TextStyle::NORMAL,
+                                FontMode::SMART, 2);
+    uint64_t k3 = FontCacheHash("hello", TextStyle::NORMAL,
+                                FontMode::SMART, 3);
+    check("cache hash distinct per flags",
+          k0 != k1 && k0 != k2 && k0 != k3 && k1 != k2 && k1 != k3 &&
+              k2 != k3);
+    check("cache hash deterministic",
+          FontCacheHash("hello", TextStyle::NORMAL, FontMode::SMART,
+                        1) == k1);
+    check("cache hash masks stray flag bits",
+          FontCacheHash("hello", TextStyle::NORMAL, FontMode::SMART,
+                        4) == k0 &&
+              FontCacheHash("hello", TextStyle::NORMAL, FontMode::SMART,
+                            255) == k3);
+    check("cache hash differs by style and mode",
+          FontCacheHash("hello", TextStyle::H1, FontMode::SMART, 0) !=
+                  k0 &&
+              FontCacheHash("hello", TextStyle::NORMAL,
+                            FontMode::INTER_ONLY, 0) != k0);
+  }
+
+  // Synthetic style bits: flags OR onto the current style, other
+  // bits (e.g. underline=4) preserved, stray bits masked.
+  check("synthetic flags 0 leaves style unchanged",
+        SyntheticStyleForFlags(0, 0) == 0 &&
+            SyntheticStyleForFlags(0, 4) == 4);
+  check("synthetic bold/italic/both bits",
+        SyntheticStyleForFlags(1, 0) == 1 &&
+            SyntheticStyleForFlags(2, 0) == 2 &&
+            SyntheticStyleForFlags(3, 0) == 3);
+  check("synthetic preserves existing bits and masks strays",
+        SyntheticStyleForFlags(1, 4) == 5 &&
+            SyntheticStyleForFlags(255, 4) == 7);
+
+  // Variant pick: preferred family wins; cross-family only when
+  // the preferred regular face is also missing.
+  check("variant preferred present wins",
+        PickVariantFont(22, 11, true, 1) == 22);
+  check("variant preferred missing + regular usable -> none (synthetic)",
+        PickVariantFont(0, 11, true, 1) == 0);
+  check("variant preferred missing + regular missing -> other family",
+        PickVariantFont(0, 11, false, 1) == 11);
+  check("variant 0 never picks",
+        PickVariantFont(22, 11, false, 0) == 0);
+
+  // Variant file naming table.
+  check("variant file names",
+        VariantFileName(0, 1) == "Inter-Bold.ttf" &&
+            VariantFileName(0, 2) == "Inter-Italic.ttf" &&
+            VariantFileName(0, 3) == "Inter-BoldItalic.ttf" &&
+            VariantFileName(1, 1) == "DroidSansFallback-Bold.ttf" &&
+            VariantFileName(1, 2) == "DroidSansFallback-Italic.ttf" &&
+            VariantFileName(1, 3) == "DroidSansFallback-BoldItalic.ttf");
+}
+
+// Issue #10: emphasis flags from semantic tags and inline style
+// attributes, captured at each word's first character.
+static void flagTests() {
+  printf("--- emphasis flags (issue #10) ---\n");
+  expectFlags("b/i/both tags",
+              "<p>plain <b>bold</b> <i>ital</i> <b><i>both</i></b> "
+              "end</p>",
+              "plain:-|bold:B|ital:I|both:X|end:-|\\n:-");
+  expectFlags("strong/em tags", "<p><strong>str</strong> <em>em</em></p>",
+              "str:B|em:I|\\n:-");
+  expectFlags("two-word strong keeps bold on second word",
+              "<p><strong>Strong text</strong> and "
+              "<em>emphasized text</em> end</p>",
+              "Strong:B|text:B|and:-|emphasized:I|text:I|end:-|\\n:-");
+  expectFlags("nested emphasis restores outer flag",
+              "<p><b>bold <i>bi</i> again</b> plain</p>",
+              "bold:B|bi:X|again:B|plain:-|\\n:-");
+  expectFlags("unclosed emphasis resets at block boundary",
+              "<b>bold para<p>regular</p>",
+              "bold:B|para:B|\\n:-|regular:-|\\n:-");
+  expectFlags("inline style weight/style on span",
+              "<p><span style=\"font-weight:bold\">sb</span> "
+              "<span style=\"font-style:italic\">si</span> plain</p>",
+              "sb:B|si:I|plain:-|\\n:-");
+  expectFlags("numeric font-weight >= 600 is bold, 400 is not",
+              "<span style=\"font-weight:700\">n700</span> "
+              "<span style=\"font-weight:400\">n400</span>",
+              "n700:B|n400:-");
+  expectFlags("self-closing b does not leak emphasis",
+              "<p><b/>plain</p>", "plain:-|\\n:-");
+  expectFlags("bold inside heading, reset after heading",
+              "<h1><b>Head</b></h1><p>body</p>",
+              "Head:B|\\n:-|body:-|\\n:-");
+  expectFlags("style on block element scopes to its content",
+              "<p style=\"font-weight:bold\">all bold</p><p>plain</p>",
+              "all:B|bold:B|\\n:-|plain:-|\\n:-");
+  expectFlags("mid-word emphasis start does not flag the word",
+              "<p>wo<b>rd</b> rest</p>", "word:-|rest:-|\\n:-");
+
+  // Style-attribute parsing matrix: values, boundaries, casings.
+  expectFlags("weight 599 is not bold, 600 is",
+              "<span style=\"font-weight:599\">w599</span> "
+              "<span style=\"font-weight:600\">w600</span>",
+              "w599:-|w600:B");
+  expectFlags("weight with leading zeros",
+              "<span style=\"font-weight:0600\">wz</span>", "wz:B");
+  expectFlags("oblique and oblique angle are italic",
+              "<span style=\"font-style:oblique\">ob</span> "
+              "<span style=\"font-style:oblique 10deg\">oa</span>",
+              "ob:I|oa:I");
+  expectFlags("bolder is bold",
+              "<span style=\"font-weight:bolder\">bo</span>", "bo:B");
+  expectFlags("single-quoted style value",
+              "<span style='font-weight:bold'>sq</span>", "sq:B");
+  expectFlags("spaces around = and colon",
+              "<span style = \"font-weight : bold\">sp</span>", "sp:B");
+  expectFlags("uppercase STYLE/property/value and <B>/<EM> tags",
+              "<SPAN STYLE=\"FONT-WEIGHT:BOLD\">up</SPAN> "
+              "<B>ub</B> <EM>ue</EM>",
+              "up:B|ub:B|ue:I");
+  expectFlags("both properties in one attribute give both flags",
+              "<span style=\"font-weight:bold;font-style:italic\">bo"
+              "</span>",
+              "bo:X");
+  expectFlags("other properties interleaved",
+              "<span style=\"color:red;font-weight:700;margin:0\">"
+              "il</span>",
+              "il:B");
+  expectFlags("other attributes before style",
+              "<span class=\"c\" id=\"i\" style=\"font-weight:bold\">"
+              "oa</span>",
+              "oa:B");
+  expectFlags("duplicate style attributes: first wins",
+              "<span style=\"font-weight:bold\" "
+              "style=\"font-weight:normal\">du</span>",
+              "du:B");
+  expectFlags("data-style attribute does not count as style",
+              "<span data-style=\"font-weight:bold\">ds</span> plain",
+              "ds:-|plain:-");
+  expectFlags("unrelated style declarations set no flags",
+              "<span style=\"color:red;margin:0\">un</span>", "un:-");
+  expectFlags("unquoted style value",
+              "<span style=font-weight:bold>uq</span>", "uq:B");
+  expectFlags("newline after semicolon before property",
+              "<span style=\"color:red;\nfont-weight:bold\">nl1</span>",
+              "nl1:B");
+  expectFlags("newline after colon before value",
+              "<span style=\"font-weight:\nbold\">nl2</span>", "nl2:B");
+  expectFlags("newline after keyword and CRLF before property",
+              "<span style=\"font-weight:bold\n\">nl3</span> "
+              "<span style=\"color:red;\r\nfont-style:italic\">nl4"
+              "</span>",
+              "nl3:B|nl4:I");
+  expectFlags("keyword prefix without delimiter is not bold",
+              "<span style=\"font-weight:boldish\">bi</span>", "bi:-");
+  expectFlags("italicx is not italic",
+              "<span style=\"font-style:italicx\">ix</span>", "ix:-");
+  expectFlags("600px is not a numeric weight",
+              "<span style=\"font-weight:600px\">px</span>", "px:-");
+  expectFlags("embedded xfont-weight is not a property boundary",
+              "<span style=\"xfont-weight:bold\">xf</span>", "xf:-");
+  expectFlags("huge numeric weight saturates to bold",
+              "<span style=\"font-weight:99999999999999999999\">hu"
+              "</span>",
+              "hu:B");
+  expectFlags("quoted > in earlier attribute does not hide style",
+              "<span title=\"a>b\" style=\"font-weight:bold\">x</span>",
+              "x:B");
+  expectFlags("stray quote before > does not hang (regression)",
+              "<p><span \"a>b\" style=\"font-weight:bold\">x</span> "
+              "y</p>",
+              "x:-|y:-|\\n:-");
+
+  // Span/stack semantics: nesting identity, normal-clears, stray
+  // closes, crossed tags, self-closing forms.
+  expectFlags("plain inner span does not cancel styled outer span",
+              "<span style=\"font-weight:bold\">a <span>b</span> c"
+              "</span> d",
+              "a:B|b:B|c:B|d:-");
+  expectFlags("nested styled spans with different properties",
+              "<span style=\"font-weight:bold\">a "
+              "<span style=\"font-style:italic\">b</span> c</span> d",
+              "a:B|b:X|c:B|d:-");
+  expectFlags("same-flag nested styled spans count depth",
+              "<span style=\"font-weight:bold\">a "
+              "<span style=\"font-weight:bold\">b</span> c</span> d",
+              "a:B|b:B|c:B|d:-");
+  expectFlags("explicit normal cancels inherited emphasis",
+              "<span style=\"font-weight:bold\">a "
+              "<span style=\"font-weight:normal\">b</span> c</span>",
+              "a:B|b:-|c:B");
+  expectFlags("font-style normal cancels inherited italic",
+              "<i>a <span style=\"font-style:normal\">b</span> c</i>",
+              "a:I|b:-|c:I");
+  expectFlags("normal on semantic tag overrides its own emphasis",
+              "<b style=\"font-weight:normal\">x</b> y", "x:-|y:-");
+  expectFlags("semantic plus style on same element combines",
+              "<b style=\"font-style:italic\">x</b> y", "x:X|y:-");
+  expectFlags("crossed tags pop through the matching open",
+              "<b><i>x</b> y </i> z", "x:X|y:-|z:-");
+  expectFlags("stray closes are no-ops",
+              "</b>plain <i>x</i></i> y", "plain:-|x:I|y:-");
+  expectFlags("end-mid-word close still flags the whole word",
+              "<p><b>bo</b>ld rest</p>", "bold:B|rest:-|\\n:-");
+  expectFlags("glued word after close keeps start flags",
+              "<b>bold</b>word rest", "boldword:B|rest:-");
+  expectFlags("emphasis persists across br",
+              "<b>bold<br>still</b> plain", "bold:B|\\n:-|still:B|plain:-");
+  expectFlags("unclosed emphasis at EOF", "<b>bold", "bold:B");
+  expectFlags("heading open resets inherited emphasis",
+              "<b>bold<h1>Head</h1>plain",
+              "bold:B|\\n:-|Head:-|\\n:-|plain:-");
+  expectFlags("stray block close resets emphasis",
+              "<b>bold</p>plain", "bold:B|\\n:-|plain:-");
+  expectFlags("self-closing emphasis tags do not leak",
+              "<i/>a <em/>b <strong/>c "
+              "<span style=\"font-weight:bold\"/>d",
+              "a:-|b:-|c:-|d:-");
+  expectFlags("CJK words inside emphasis are flagged",
+              "<b>\xE4\xB8\xAD\xE6\x96\x87</b> plain",
+              "\xE4\xB8\xAD:B|\xE6\x96\x87:B|plain:-");
+  {
+    // 16 nested styled spans: all tracked. A 17th styled element
+    // inside still inherits; after it closes the outer flag holds.
+    std::string html, closes;
+    for (int i = 0; i < 16; i++)
+      html += "<span style=\"font-weight:bold\">";
+    html += "<span style=\"font-style:italic\">x</span> y";
+    for (int i = 0; i < 16; i++)
+      html += "</span>";
+    html += " z";
+    expectFlags("16 nested styled spans plus inner italic span",
+                html.c_str(), "x:X|y:B|z:-");
+  }
+  {
+    // 100 nested <b>: stack cap keeps flags sane, closes drain it.
+    std::string html;
+    for (int i = 0; i < 100; i++)
+      html += "<b>";
+    html += "x";
+    for (int i = 0; i < 100; i++)
+      html += "</b>";
+    html += " y";
+    expectFlags("100 nested b tags", html.c_str(), "x:B|y:-");
+  }
+}
+
+// --- Segment builder (shared line_segments.h, issue #10) ---
+struct TestSeg {
+  int start;
+  int len;
+  int width;
+  unsigned char flags;
+};
+
+struct SegCase {
+  const char *words[20];
+  int lens[20];
+  unsigned char flags[20];
+  int widths[20];
+  int spaces[4];
+  int n;
+  int cap;
+  bool nullFlags;
+};
+
+static SegCase MakeSegCase(const char *const *words,
+                           const unsigned char *flags, const int *widths,
+                           int n, int spaceAll, int cap,
+                           bool nullFlags = false) {
+  SegCase c = {};
+  c.n = n;
+  c.cap = cap;
+  c.nullFlags = nullFlags;
+  for (int f = 0; f < 4; f++)
+    c.spaces[f] = spaceAll;
+  for (int i = 0; i < n; i++) {
+    c.words[i] = words[i];
+    c.lens[i] = (int)strlen(words[i]);
+    c.flags[i] = flags ? flags[i] : 0;
+    c.widths[i] = widths ? widths[i] : 0;
+  }
+  return c;
+}
+
+static void RunSegCase(const char *name, const SegCase &c,
+                       const char *wantText, const char *wantSegs) {
+  TestSeg segs[8];
+  char text[256];
+  int flatSpaces[24] = {};
+  for (int f = 0; f < 4; f++)
+    flatSpaces[f] = c.spaces[f]; // NORMAL row (all styles NORMAL here)
+  TextStyle styles[20];
+  for (int i = 0; i < c.n; i++)
+    styles[i] = TextStyle::NORMAL;
+  int outLen = -1;
+  int segCount = BuildLineSegments(
+      c.words, c.lens, styles, c.nullFlags ? nullptr : c.flags, c.widths,
+      flatSpaces, 0, c.n, text, c.cap ? c.cap : 256, segs, 8, &outLen);
+  std::string gotText(text, outLen);
+  std::string gotSegs;
+  int tilePos = 0;
+  bool tiles = true;
+  for (int i = 0; i < segCount; i++) {
+    if (segs[i].start != tilePos)
+      tiles = false;
+    tilePos += segs[i].len;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d,%d,%d,%d;", segs[i].start, segs[i].len,
+             (int)segs[i].flags, segs[i].width);
+    gotSegs += buf;
+  }
+  if (tilePos != outLen)
+    tiles = false;
+  if (tiles && gotText == wantText && gotSegs == wantSegs) {
+    passes++;
+    printf("PASS %s\n", name);
+  } else {
+    failures++;
+    printf("FAIL %s\n  got:  text=%s segs=%s tiles=%d\n  want: text=%s "
+           "segs=%s\n",
+           name, gotText.c_str(), gotSegs.c_str(), (int)tiles, wantText,
+           wantSegs);
+  }
+}
+
+static void segmentTests() {
+  printf("--- line segment builder (shared line_segments.h) ---\n");
+  {
+    const char *w[] = {"a", "b", "c", "d"};
+    unsigned char f[] = {0, 1, 1, 0};
+    int wd[] = {10, 10, 10, 10};
+    RunSegCase("mixed run tiles text with boundary before space",
+               MakeSegCase(w, f, wd, 4, 5, 0), "a b c d",
+               "0,1,0,10;1,4,1,30;5,2,0,15;");
+  }
+  {
+    const char *w[] = {"Bold", "x", "plain"};
+    unsigned char f[] = {1, 1, 0};
+    int wd[] = {40, 10, 50};
+    RunSegCase("first-word flagged line",
+               MakeSegCase(w, f, wd, 3, 5, 0), "Bold x plain",
+               "0,6,1,55;6,6,0,55;");
+  }
+  {
+    const char *w[] = {"a", "b"};
+    unsigned char f[] = {1, 1};
+    int wd[] = {10, 10};
+    RunSegCase("uniform flagged line is one segment",
+               MakeSegCase(w, f, wd, 2, 5, 0), "a b", "0,3,1,25;");
+  }
+  {
+    const char *w[] = {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
+                       "k", "l", "m", "n", "o", "p", "q", "r", "s", "t"};
+    unsigned char f[20];
+    int wd[20];
+    for (int i = 0; i < 20; i++) {
+      f[i] = (unsigned char)(i % 2);
+      wd[i] = 10;
+    }
+    RunSegCase("overflow beyond 8 segments merges into last",
+               MakeSegCase(w, f, wd, 20, 5, 0),
+               "a b c d e f g h i j k l m n o p q r s t",
+               "0,1,0,10;1,2,1,15;3,2,0,15;5,2,1,15;7,2,0,15;9,2,1,15;"
+               "11,2,0,15;13,26,1,195;");
+  }
+  {
+    const char *w[] = {"aaaa", "bbbb", "cccc"};
+    unsigned char f[] = {0, 1, 1};
+    int wd[] = {10, 10, 10};
+    RunSegCase("truncation at line cap tiles truncated text",
+               MakeSegCase(w, f, wd, 3, 5, 10), "aaaa", "0,4,0,10;");
+  }
+  {
+    const char *w[] = {"aa", "bb", "cc"};
+    unsigned char f[] = {0, 1, 1};
+    int wd[] = {20, 20, 20};
+    RunSegCase("boundary just inside the cap",
+               MakeSegCase(w, f, wd, 3, 5, 10), "aa bb cc",
+               "0,2,0,20;2,6,1,50;");
+  }
+  {
+    RunSegCase("empty range", MakeSegCase(nullptr, nullptr, nullptr, 0, 5, 0),
+               "", "");
+  }
+  {
+    const char *w[] = {"a", "b"};
+    int wd[] = {10, 10};
+    RunSegCase("nullptr flags array yields one plain segment",
+               MakeSegCase(w, nullptr, wd, 2, 5, 0, true), "a b",
+               "0,3,0,25;");
+  }
 }
 
 int main(int argc, char **argv) {
@@ -621,6 +1103,12 @@ int main(int argc, char **argv) {
 
   // --- 9. Font selection fallback (issue #7) ---
   fontSelectionTests();
+
+  // --- 10. Emphasis flags (issue #10) ---
+  flagTests();
+
+  // --- 11. Line segment builder (issue #10) ---
+  segmentTests();
 
   printf("\n%d passed, %d failed\n", passes, failures);
 

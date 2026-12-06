@@ -18,6 +18,7 @@
 #include "text_renderer.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 // True if any entry in a style->font map actually loaded. A map can
@@ -118,6 +119,68 @@ FontT PickFontFromMaps(const MapT &primaries, const MapT &fallbacks,
   FontT fallbackNormal = FindFont<FontT>(fallbacks, TextStyle::NORMAL);
   return PickFont(primaryNormal, fallbackNormal, primaryNormal,
                   fallbackNormal, mode, wideText);
+}
+
+// FNV-1a cache key over text + style + mode + emphasis flags.
+// Flags are masked to the two defined bits so stray bits cannot
+// mint distinct keys for identical glyphs. Pure so the host tests
+// can pin flag separation (dropping flags from the hash would make
+// bold text reuse the regular texture/metrics silently).
+inline uint64_t FontCacheHash(const char *text, TextStyle style,
+                              FontMode mode, unsigned char flags) {
+  uint64_t hash = 14695981039346656037ULL;
+  hash ^= (uint64_t)style;
+  hash *= 1099511628211ULL;
+  hash ^= (uint64_t)mode;
+  hash *= 1099511628211ULL;
+  hash ^= (uint64_t)(flags & 3);
+  hash *= 1099511628211ULL;
+  const unsigned char *u = (const unsigned char *)text;
+  while (*u) {
+    hash ^= *u++;
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
+// SDL_ttf style bits coincide with TEXT_FLAG values (BOLD=1,
+// ITALIC=2); text_renderer.cpp static-asserts that against the
+// real SDL_ttf constants. Other bits in currentStyle (underline,
+// strikethrough) are preserved.
+inline int SyntheticStyleForFlags(unsigned char flags, int currentStyle) {
+  return currentStyle | (flags & 3);
+}
+
+// Pick a variant (bold=1/italic=2/both=3) face: the preferred
+// family's variant at the requested style wins; the other family's
+// variant is used only when the preferred family's regular face is
+// also missing (style and NORMAL). Otherwise returns FontT() so
+// the caller synthetic-styles the preferred regular face instead
+// of rendering glyphs the other family may not have (e.g. CJK on
+// Inter). NORMAL-style variants are deliberately not borrowed:
+// synthetic styling at the requested size beats a body-size face.
+template <typename FontT>
+FontT PickVariantFont(FontT preferredVariant, FontT otherVariant,
+                      bool preferredRegularUsable, int variant) {
+  if (variant == 0)
+    return FontT();
+  if (preferredVariant)
+    return preferredVariant;
+  if (!preferredRegularUsable)
+    return otherVariant;
+  return FontT();
+}
+
+// fonts/ file name for a family/variant combination. Variant 0 is
+// the regular face and is not loaded through this helper in
+// production (regulars use their historical file names).
+inline std::string VariantFileName(int family, int variant) {
+  const char *stem = family == 0 ? "Inter" : "DroidSansFallback";
+  const char *suffix = variant == 1   ? "-Bold"
+                       : variant == 2 ? "-Italic"
+                       : variant == 3 ? "-BoldItalic"
+                                      : "";
+  return std::string(stem) + suffix + ".ttf";
 }
 
 // Join a base directory and a relative path with exactly one

@@ -1,4 +1,5 @@
 #include "blank_line_layout.h"
+#include "line_segments.h"
 #include "cover_renderer.h"
 #include "debug_logger.h"
 #include "epub_reader.h"
@@ -35,10 +36,20 @@ static PowerMode currentPowerMode = POWER_MODE_BALANCED;
 #define MAX_WORDS 20000
 #define WORD_BUFFER_SIZE 262144
 #define MAX_LINE_LEN 256
+#define MAX_LINE_SEGMENTS 8
 
 // Reader Layout Constants
 #define LAYOUT_MARGIN 24
 #define LAYOUT_START_Y 45
+
+struct LineSegment {
+  uint16_t start; // offset into LineInfo::text
+  uint16_t len;
+  uint16_t width; // layout width incl. leading space, if any
+  unsigned char flags; // WORD_FLAG_* bits for this slice
+  unsigned char pad;
+};
+static_assert(sizeof(LineSegment) == 8, "LineSegment packing changed");
 
 struct LineInfo {
   char text[MAX_LINE_LEN];
@@ -46,6 +57,10 @@ struct LineInfo {
   int startWordIdx;  // Used for anchor tracking during reflow
   uint64_t cacheKey; // Pre-calculated render key
   bool isBlank;      // True only for slots written by the blank-line path
+  // Emphasis segments within text[], set by processLayout.
+  // segCount == 1 means uniform flags (whole-line fast path).
+  LineSegment segs[MAX_LINE_SEGMENTS];
+  int segCount;
 };
 
 static int layoutMargin = 24;
@@ -80,9 +95,10 @@ static CoverRenderer coverRenderer;
 static char *words[MAX_WORDS];
 static int wordLens[MAX_WORDS];
 static TextStyle wordStyles[MAX_WORDS];
+static unsigned char wordFlags[MAX_WORDS]; // WORD_FLAG_* per word
 static int wordWidths[MAX_WORDS]; // Cached widths for O(N) layout
 static char wordBuffer[WORD_BUFFER_SIZE];
-static int cachedSpaceWidths[6]; // Cache space width per style
+static int cachedSpaceWidths[6][4]; // Cache space width per style+flags
 static bool spaceWidthsDirty = true;
 
 enum AppState { STATE_LIBRARY, STATE_READER, STATE_SETTINGS };
@@ -131,9 +147,10 @@ void resetLayout(int chapterIndex, EpubReader &reader,
   memset(words, 0, sizeof(words));
   memset(wordStyles, 0, sizeof(wordStyles));
   memset(wordLens, 0, sizeof(wordLens));
+  memset(wordFlags, 0, sizeof(wordFlags));
 
   extractor.ExtractWords((char *)raw_data, words, wordStyles, wordLens,
-                         MAX_WORDS, wordBuffer, WORD_BUFFER_SIZE);
+                         wordFlags, MAX_WORDS, wordBuffer, WORD_BUFFER_SIZE);
   free(raw_data);
 
   for (int i = 0; i < MAX_WORDS; i++) {
@@ -228,7 +245,10 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
   // Pre-cache space widths for common styles if needed
   if (spaceWidthsDirty) {
     for (int i = 0; i < 6; i++) {
-      cachedSpaceWidths[i] = renderer.MeasureTextWidth(" ", (TextStyle)i);
+      for (int f = 0; f < 4; f++) {
+        cachedSpaceWidths[i][f] = renderer.MeasureTextWidth(
+            " ", (TextStyle)i, (unsigned char)f);
+      }
     }
     spaceWidthsDirty = false;
   }
@@ -286,14 +306,18 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
       // O(N) Layout: Use cached word widths
       if (wordWidths[layoutState.wordIdx] == -1) {
         wordWidths[layoutState.wordIdx] = renderer.MeasureTextWidth(
-            words[layoutState.wordIdx], wordStyles[layoutState.wordIdx]);
+            words[layoutState.wordIdx], wordStyles[layoutState.wordIdx],
+            wordFlags[layoutState.wordIdx]);
       }
 
       int wordW = wordWidths[layoutState.wordIdx];
-      int spaceW =
-          (currentLineWidth == 0)
-              ? 0
-              : cachedSpaceWidths[(int)wordStyles[layoutState.wordIdx]];
+      int spaceW = 0;
+      if (currentLineWidth > 0) {
+        // The separating space renders as the first character of
+        // the following segment; cached widths are per style+flags.
+        spaceW = cachedSpaceWidths[(int)wordStyles[layoutState.wordIdx]]
+                                  [wordFlags[layoutState.wordIdx] & 3];
+      }
 
       if (currentLineWidth + spaceW + wordW > maxWidth && currentLineWidth > 0)
         break;
@@ -307,22 +331,28 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
 
     if (layoutState.wordIdx > lineStartWordIdx &&
         totalLines < MAX_CHAPTER_LINES) {
-      // Reconstruct line string only once per line
+      // Reconstruct line string only once per line, recording
+      // emphasis segments and their layout widths (see
+      // line_segments.h). The segment cap shrinks on dense pages
+      // so one page cannot thrash the renderer's texture cache.
       char *linePtr = chapterLines[totalLines].text;
-      int lineLen = 0;
-      for (int i = lineStartWordIdx; i < layoutState.wordIdx; i++) {
-        int wlen = wordLens[i];
-        if (lineLen + wlen + 2 < MAX_LINE_LEN) {
-          if (i > lineStartWordIdx) {
-            linePtr[lineLen++] = ' ';
-          }
-          if (words[i]) {
-            memcpy(linePtr + lineLen, words[i], wlen);
-            lineLen += wlen;
-          }
-        }
+      LineInfo &line = chapterLines[totalLines];
+      int effectiveMaxSegs = MAX_LINE_SEGMENTS;
+      if (linesPerPage > 0) {
+        int byCache = 100 / linesPerPage; // texture budget reserve
+        if (byCache < effectiveMaxSegs)
+          effectiveMaxSegs = byCache;
+        if (effectiveMaxSegs < 2)
+          effectiveMaxSegs = 2;
       }
-      linePtr[lineLen] = '\0';
+      int lineLen = 0;
+      line.segCount = BuildLineSegments(words, wordLens, wordStyles,
+                                        wordFlags, wordWidths,
+                                        &cachedSpaceWidths[0][0],
+                                        lineStartWordIdx,
+                                        layoutState.wordIdx, linePtr,
+                                        MAX_LINE_LEN, line.segs,
+                                        effectiveMaxSegs, &lineLen);
 
       bool redundant = false;
       if (totalLines < 15) {
@@ -336,8 +366,15 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
       } else {
         chapterLines[totalLines].style = currentLineStyle;
         chapterLines[totalLines].startWordIdx = lineStartWordIdx;
+        // Uniform lines cache by whole-line key including flags.
+        // Mixed lines recompute per-segment keys at render time;
+        // their whole-line key is unused (store 0).
         chapterLines[totalLines].cacheKey =
-            renderer.GetCacheKey(linePtr, currentLineStyle);
+            chapterLines[totalLines].segCount == 1
+                ? renderer.GetCacheKey(
+                      linePtr, currentLineStyle,
+                      chapterLines[totalLines].segs[0].flags)
+                : 0;
         chapterLines[totalLines].isBlank = false;
 
         // Position Recovery Logic
@@ -931,24 +968,74 @@ int main(int argc, char *argv[]) {
 
           if (!txt || txt[0] == '\0')
             continue;
+          uint32_t lineColor = s == TextStyle::NORMAL
+                                   ? themeColors.text
+                                   : themeColors.heading;
+          if (li.segCount > 1) {
+            // Mixed emphasis inside the line: draw segment by
+            // segment so each slice gets its own flags/texture.
+            // Widths come from layout (stored per segment), so the
+            // frame loop does not re-measure.
+            char segBuf[MAX_LINE_LEN + 1];
+            int totalW = 0;
+            for (int si = 0; si < li.segCount; si++)
+              totalW += li.segs[si].width;
+            int startOff;
+            if (s == TextStyle::NORMAL)
+              startOff = layoutMargin;
+            else if (isRotated)
+              startOff = (SCREEN_HEIGHT - totalW) / 2;
+            else
+              startOff = (SCREEN_WIDTH - totalW) / 2;
+            int off = 0;
+            for (int si = 0; si < li.segCount; si++) {
+              int len = li.segs[si].len;
+              int start = li.segs[si].start;
+              if (len > 0 && start >= 0 && start < MAX_LINE_LEN) {
+                if (len > MAX_LINE_LEN - start)
+                  len = MAX_LINE_LEN - start;
+                memcpy(segBuf, txt + start, len);
+                segBuf[len] = '\0';
+                uint64_t segKey =
+                    renderer.GetCacheKey(segBuf, s, li.segs[si].flags);
+                if (isRotated)
+                  renderer.RenderTextWithKey(
+                      segBuf, segKey,
+                      SCREEN_WIDTH - (layoutStartY + i * stepY),
+                      startOff + off, lineColor, s, 90.0f,
+                      li.segs[si].flags);
+                else
+                  renderer.RenderTextWithKey(segBuf, segKey, startOff + off,
+                                             layoutStartY + i * stepY,
+                                             lineColor, s, 0.0f,
+                                             li.segs[si].flags);
+              }
+              off += li.segs[si].width;
+            }
+            continue;
+          }
+          unsigned char lineFlags =
+              li.segCount == 1 ? li.segs[0].flags : 0;
           if (s == TextStyle::NORMAL) {
             if (isRotated)
               renderer.RenderTextWithKey(
                   txt, key, SCREEN_WIDTH - (layoutStartY + i * stepY),
-                  layoutMargin, themeColors.text, s, 90.0f);
+                  layoutMargin, themeColors.text, s, 90.0f, lineFlags);
             else
               renderer.RenderTextWithKey(txt, key, layoutMargin,
                                          layoutStartY + i * stepY,
-                                         themeColors.text, s, 0.0f);
+                                         themeColors.text, s, 0.0f, lineFlags);
           } else {
             if (isRotated)
               renderer.RenderTextCenteredWithKey(txt, key,
                                                  (layoutStartY + i * stepY),
-                                                 themeColors.heading, s, 90.0f);
+                                                 themeColors.heading, s, 90.0f,
+                                                 lineFlags);
             else
               renderer.RenderTextCenteredWithKey(txt, key,
                                                  layoutStartY + i * stepY,
-                                                 themeColors.heading, s, 0.0f);
+                                                 themeColors.heading, s, 0.0f,
+                                                 lineFlags);
           }
         }
       }

@@ -46,6 +46,7 @@ NewlineRunResult LayoutNewlineRun(int runStart, int newlines,
   slots[totalLines].startWordIdx = runStart;
   slots[totalLines].cacheKey = 0; // blank lines are never rendered
   slots[totalLines].isBlank = true;
+  slots[totalLines].segCount = 0;
 
   r.emitted = true;
   r.emittedSlotIndex = totalLines;

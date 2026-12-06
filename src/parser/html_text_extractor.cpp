@@ -39,6 +39,176 @@ namespace {
     return false;
   }
 
+  // Bounded case-insensitive substring search within [begin, end).
+  const char *BoundedFindCI(const char *begin, const char *end,
+                            const char *needle) {
+    size_t n = strlen(needle);
+    if (end - begin < (long)n)
+      return nullptr;
+    for (const char *p = begin; p + n <= end; ++p) {
+      if (strncasecmp(p, needle, n) == 0)
+        return p;
+    }
+    return nullptr;
+  }
+
+  // Find a CSS property name at a declaration boundary (start of
+  // the style value, or after ';'/whitespace), so embedded text
+  // like "xfont-weight" does not count.
+  const char *FindProperty(const char *v, const char *vEnd,
+                           const char *name) {
+    const char *p = v;
+    while (p) {
+      p = BoundedFindCI(p, vEnd, name);
+      if (!p)
+        return nullptr;
+      if (p == v || p[-1] == ';' || isspace((unsigned char)p[-1]))
+        return p;
+      p++;
+    }
+    return nullptr;
+  }
+
+  // True when `kw` matches at `val` and is followed by a value
+  // delimiter (end, whitespace, ';', '!'), so "boldish"/"italicx"
+  // do not count as keywords.
+  bool KeywordAhead(const char *val, const char *vEnd, const char *kw) {
+    size_t n = strlen(kw);
+    if (val + (long)n > vEnd || strncasecmp(val, kw, n) != 0)
+      return false;
+    const char *after = val + n;
+    return after >= vEnd || *after == ';' || *after == '!' ||
+           isspace((unsigned char)*after);
+  }
+
+  // Tri-state emphasis bits returned by StyleAttrFlags: an
+  // explicit normal/<600 declaration clears inherited emphasis
+  // instead of merely not setting it.
+  enum StyleFlagBits : unsigned char {
+    SF_BOLD_SET = 1,
+    SF_ITALIC_SET = 2,
+    SF_BOLD_CLEARED = 4,
+    SF_ITALIC_CLEARED = 8,
+  };
+
+  // Walk the attribute list in the tag region [p, q) (after the tag
+  // name) looking for a style attribute at an attribute-name
+  // position, so `style=` inside another attribute's quoted value
+  // does not count. Quoted and unquoted values are accepted.
+  bool FindStyleAttrValue(const char *p, const char *q, const char **outB,
+                          const char **outE) {
+    const char *r = p;
+    while (r < q) {
+      while (r < q && (isspace((unsigned char)*r) || *r == '/'))
+        r++;
+      if (r >= q || *r == '>')
+        break; // '>' inside the region (stray quote): stop, no progress otherwise
+      const char *nameStart = r;
+      while (r < q && !isspace((unsigned char)*r) && *r != '=' &&
+             *r != '>' && *r != '/')
+        r++;
+      size_t nameLen = (size_t)(r - nameStart);
+      while (r < q && isspace((unsigned char)*r))
+        r++;
+      const char *valB = nullptr;
+      const char *valE = nullptr;
+      if (r < q && *r == '=') {
+        r++;
+        while (r < q && isspace((unsigned char)*r))
+          r++;
+        if (r < q && (*r == '"' || *r == '\'')) {
+          char quote = *r++;
+          valB = r;
+          while (r < q && *r != quote)
+            r++;
+          valE = r;
+          if (r < q)
+            r++;
+        } else {
+          valB = r;
+          while (r < q && !isspace((unsigned char)*r) && *r != '>')
+            r++;
+          valE = r;
+        }
+      }
+      if (valB && nameLen == 5 &&
+          strncasecmp(nameStart, "style", 5) == 0) {
+        *outB = valB;
+        *outE = valE;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Emphasis bits (SF_*) from a style="..." attribute inside the
+  // tag region [p, q): font-weight bold/bolder/>=600 set,
+  // normal/lighter/<600 cleared; font-style italic/oblique set,
+  // normal cleared. Bounded by the region and by a 1 KiB scan
+  // window (style= lives near the tag name in practice).
+  unsigned char StyleAttrFlags(const char *p, const char *q) {
+    unsigned char flags = 0;
+    if (q - p > 1024)
+      q = p + 1024;
+    const char *v = nullptr;
+    const char *vEnd = nullptr;
+    if (!FindStyleAttrValue(p, q, &v, &vEnd))
+      return 0;
+    const char *w = FindProperty(v, vEnd, "font-weight");
+    if (w) {
+      const char *val = w + 11;
+      while (val < vEnd &&
+             (isspace((unsigned char)*val) || *val == ':'))
+        val++;
+      if (KeywordAhead(val, vEnd, "bold") ||
+          KeywordAhead(val, vEnd, "bolder")) {
+        flags |= SF_BOLD_SET;
+      } else if (KeywordAhead(val, vEnd, "normal") ||
+                 KeywordAhead(val, vEnd, "lighter")) {
+        flags |= SF_BOLD_CLEARED;
+      } else if (val < vEnd && isdigit((unsigned char)*val)) {
+        int weight = 0;
+        const char *digitsEnd = val;
+        while (digitsEnd < vEnd && isdigit((unsigned char)*digitsEnd)) {
+          if (weight <= 10000)
+            weight = weight * 10 + (*digitsEnd - '0');
+          digitsEnd++;
+        }
+        bool delimited = digitsEnd >= vEnd || *digitsEnd == ';' ||
+                         *digitsEnd == '!' ||
+                         isspace((unsigned char)*digitsEnd);
+        if (delimited) {
+          flags |= weight >= 600 ? SF_BOLD_SET : SF_BOLD_CLEARED;
+        }
+      }
+    }
+    const char *st = FindProperty(v, vEnd, "font-style");
+    if (st) {
+      const char *val = st + 10;
+      while (val < vEnd &&
+             (isspace((unsigned char)*val) || *val == ':'))
+        val++;
+      if (KeywordAhead(val, vEnd, "italic") ||
+          KeywordAhead(val, vEnd, "oblique")) {
+        flags |= SF_ITALIC_SET;
+      } else if (KeywordAhead(val, vEnd, "normal")) {
+        flags |= SF_ITALIC_CLEARED;
+      }
+    }
+    return flags;
+  }
+
+  bool IsVoidElement(const char *name) {
+    static const char *kVoid[] = {"br",   "hr",   "img",  "input", "meta",
+                                  "link", "col",  "base", "area",  "embed",
+                                  "source", "track", "wbr"};
+    for (size_t i = 0; i < sizeof(kVoid) / sizeof(kVoid[0]); i++) {
+      if (strcmp(name, kVoid[i]) == 0)
+        return true;
+    }
+    return false;
+  }
+
   // Scans forward for the '>' that really ends a markup construct,
   // skipping quoted attribute values (which may contain '>').
   // Returns nullptr if the string ends first. When not null,
@@ -77,8 +247,8 @@ bool HtmlTextExtractor::IsWhitespace(char c) {
 
 int HtmlTextExtractor::ExtractWords(const char *html, char **words,
                                     TextStyle *styles, int *wordLens,
-                                    int maxWords, char *wordBuffer,
-                                    int bufferSize) {
+                                    unsigned char *wordFlags, int maxWords,
+                                    char *wordBuffer, int bufferSize) {
   if (!html || !words || !styles || !wordLens || maxWords == 0 || !wordBuffer ||
       bufferSize == 0)
     return 0;
@@ -86,6 +256,64 @@ int HtmlTextExtractor::ExtractWords(const char *html, char **words,
   int wordCount = 0;
   int bufferPos = 0;
   TextStyle currentStyle = TextStyle::NORMAL;
+
+  // Inline emphasis state: a bounded stack of open elements with
+  // tri-state bold/italic contributions (-1 unset, 0 explicitly
+  // cleared, 1 set). Semantic tags and inline style= declarations
+  // both write entries; an explicit normal on an inner element
+  // cancels inherited emphasis until its close. Reset at
+  // block/heading boundaries (see the tag handling below).
+  // Elements beyond the cap are not tracked: their content still
+  // inherits tracked ancestors, and their close tag may pop a
+  // same-name tracked ancestor (documented degradation).
+  struct ElementSpan {
+    char name[16];
+    signed char bold;
+    signed char italic;
+  };
+  ElementSpan elementStack[32];
+  int elementStackCount = 0;
+  auto resetInlineEmphasis = [&]() { elementStackCount = 0; };
+  auto pushElement = [&](const char *name, signed char bold,
+                         signed char italic) {
+    if (elementStackCount >= 32)
+      return;
+    ElementSpan &e = elementStack[elementStackCount++];
+    memcpy(e.name, name, strlen(name) + 1);
+    e.bold = bold;
+    e.italic = italic;
+  };
+  auto popElement = [&](const char *name) {
+    for (int i = elementStackCount - 1; i >= 0; --i) {
+      if (strcmp(elementStack[i].name, name) == 0) {
+        elementStackCount = i;
+        return;
+      }
+    }
+  };
+  auto currentFlags = [&]() -> unsigned char {
+    unsigned char f = 0;
+    bool boldDone = false;
+    bool italicDone = false;
+    for (int i = elementStackCount - 1; i >= 0 && !(boldDone && italicDone);
+         --i) {
+      if (!boldDone && elementStack[i].bold != -1) {
+        if (elementStack[i].bold == 1)
+          f |= WORD_FLAG_BOLD;
+        boldDone = true;
+      }
+      if (!italicDone && elementStack[i].italic != -1) {
+        if (elementStack[i].italic == 1)
+          f |= WORD_FLAG_ITALIC;
+        italicDone = true;
+      }
+    }
+    return f;
+  };
+  // Emphasis snapshot taken at the current word's first character:
+  // evaluating depths at commit time would miss words whose closing
+  // emphasis tag precedes the whitespace that commits them.
+  unsigned char currentWordFlagsSnapshot = 0;
 
   // When non-null we are inside <script>/<style>/<title>: everything is
   // ignored until the matching closing tag.
@@ -101,6 +329,8 @@ int HtmlTextExtractor::ExtractWords(const char *html, char **words,
         strcpy(wordBuffer + bufferPos, currentWord);
         words[wordCount] = wordBuffer + bufferPos;
         styles[wordCount] = currentStyle;
+        if (wordFlags)
+          wordFlags[wordCount] = currentWordFlagsSnapshot;
         wordLens[wordCount] = currentWordLen;
         wordCount++;
         bufferPos += currentWordLen + 1;
@@ -121,6 +351,8 @@ int HtmlTextExtractor::ExtractWords(const char *html, char **words,
       strcpy(wordBuffer + bufferPos, "\n");
       words[wordCount] = wordBuffer + bufferPos;
       styles[wordCount] = TextStyle::NORMAL; // Newlines are style-neutral
+      if (wordFlags)
+        wordFlags[wordCount] = 0;
       wordLens[wordCount] = 1;
       wordCount++;
       bufferPos += 2;
@@ -329,6 +561,7 @@ int HtmlTextExtractor::ExtractWords(const char *html, char **words,
           pushNewline(true);
         } else if (IsHeading(tag_name)) {
           commitWord();
+          resetInlineEmphasis();
           if (!selfClosingTag) { // it's a rare but valid case for XHTML
             if (tag_name[1] == '1')
               currentStyle = TextStyle::H1;
@@ -348,9 +581,33 @@ int HtmlTextExtractor::ExtractWords(const char *html, char **words,
           // the heading open through <p>/<div> - the symmetry is the
           // point, not browser fidelity.
           currentStyle = TextStyle::NORMAL;
+          resetInlineEmphasis();
           pushNewline(false);
         }
-        // anything else (span, i, b, a, img, ...) is inline: ignored,
+        // Track every non-void, non-skipped opening element for
+        // emphasis: semantic <b>/<strong>/<i>/<em> set their axis,
+        // inline font-weight/font-style declarations override
+        // (including explicit normal, which clears inheritance).
+        if (!selfClosingTag && !IsVoidElement(tag_name) &&
+            strcmp(tag_name, "script") != 0 &&
+            strcmp(tag_name, "style") != 0 &&
+            strcmp(tag_name, "title") != 0) {
+          unsigned char sf = StyleAttrFlags(p, q);
+          signed char boldState = -1;
+          signed char italicState = -1;
+          if (sf & SF_BOLD_CLEARED)
+            boldState = 0;
+          else if ((sf & SF_BOLD_SET) || strcmp(tag_name, "b") == 0 ||
+                   strcmp(tag_name, "strong") == 0)
+            boldState = 1;
+          if (sf & SF_ITALIC_CLEARED)
+            italicState = 0;
+          else if ((sf & SF_ITALIC_SET) || strcmp(tag_name, "i") == 0 ||
+                   strcmp(tag_name, "em") == 0)
+            italicState = 1;
+          pushElement(tag_name, boldState, italicState);
+        }
+        // anything else (span, a, img, ...) is inline: ignored,
         // and does not break the current word.
       } else {
         if (strcmp(tag_name, "br") == 0) {
@@ -360,6 +617,7 @@ int HtmlTextExtractor::ExtractWords(const char *html, char **words,
         } else if (IsHeading(tag_name)) {
           commitWord(); // commit with the heading's style first
           currentStyle = TextStyle::NORMAL;
+          resetInlineEmphasis();
           pushNewline(false);
         } else if (IsBlockTag(tag_name)) {
           commitWord(); // commit pending text with its own style first
@@ -369,8 +627,10 @@ int HtmlTextExtractor::ExtractWords(const char *html, char **words,
           // ignored, so browsers would keep the heading open - the
           // symmetry is the point.)
           currentStyle = TextStyle::NORMAL;
+          resetInlineEmphasis();
           pushNewline(false);
         }
+        popElement(tag_name);
       }
 
       i = (int)(q - html); // now on '>', loop increment moves past it
@@ -385,6 +645,7 @@ int HtmlTextExtractor::ExtractWords(const char *html, char **words,
 
       // Capture the 3-byte char as a standalone "word"
       if (html[i + 1] && html[i + 2]) {
+        currentWordFlagsSnapshot = currentFlags();
         currentWord[0] = c;
         currentWord[1] = html[i + 1];
         currentWord[2] = html[i + 2];
@@ -395,6 +656,8 @@ int HtmlTextExtractor::ExtractWords(const char *html, char **words,
     } else if (IsWhitespace(c)) {
       commitWord();
     } else if (currentWordLen < 255) {
+      if (currentWordLen == 0)
+        currentWordFlagsSnapshot = currentFlags();
       currentWord[currentWordLen++] = c;
     }
   }
