@@ -183,6 +183,37 @@ void TestXhtmlSemanticParsing() {
              embeddedCssBook.blocks[1].image.widthPx == 640 &&
              embeddedCssBook.blocks[1].image.heightPx == 480,
          "image dimensions should be bounded and retained");
+
+  document::Document listAndHiddenBook;
+  Expect(parser.Parse(
+             "<html><body>"
+             "<p hidden='hidden'>invisible text</p>"
+             "<ol start='3'><li>First item</li><li>Second item</li></ol>"
+             "</body></html>trailing garbage that must be ignored",
+             &listAndHiddenBook, options),
+         "XHTML with ol and hidden should parse");
+  bool sawHiddenText = false;
+  bool sawTrailingGarbage = false;
+  for (std::size_t i = 0; i < listAndHiddenBook.blocks.size(); ++i) {
+    for (std::size_t j = 0; j < listAndHiddenBook.blocks[i].runs.size(); ++j) {
+      if (listAndHiddenBook.blocks[i].runs[j].text.find("invisible") != std::string::npos)
+        sawHiddenText = true;
+      if (listAndHiddenBook.blocks[i].runs[j].text.find("trailing garbage") != std::string::npos)
+        sawTrailingGarbage = true;
+    }
+  }
+  Expect(!sawHiddenText, "elements with hidden attribute must not appear");
+  Expect(!sawTrailingGarbage, "content after </html> must be ignored");
+  std::vector<document::DocumentBlock> listBlocks;
+  for (std::size_t i = 0; i < listAndHiddenBook.blocks.size(); ++i) {
+    if (listAndHiddenBook.blocks[i].kind == document::BlockKind::LIST_ITEM)
+      listBlocks.push_back(listAndHiddenBook.blocks[i]);
+  }
+  Expect(listBlocks.size() == 2, "ol should produce exactly 2 list item blocks");
+  Expect(!listBlocks[0].runs.empty() && listBlocks[0].runs[0].text == "3. ",
+         "first ol item should be numbered 3. ");
+  Expect(!listBlocks[1].runs.empty() && listBlocks[1].runs[0].text == "4. ",
+         "second ol item should be numbered 4. ");
 }
 
 void TestIncrementalLayout() {
@@ -358,6 +389,152 @@ void TestLayoutMakesProgressOnLongTokens() {
          "a single oversized codepoint should be emitted once");
 }
 
+void TestLayoutTypographyAndOrphans() {
+  document::TextStyle style;
+  FakeMeasurer measurer;
+  layout::IncrementalLayout layout;
+
+  document::Document hyphenBook;
+  document::DocumentBlock hyphenBlock;
+  hyphenBlock.kind = document::BlockKind::PARAGRAPH;
+  document::AppendTextRun(&hyphenBook, &hyphenBlock, "foo—bar", style);
+  hyphenBook.blocks.push_back(hyphenBlock);
+
+  layout.SetDocument(&hyphenBook);
+  layout::Config hyphenConfig;
+  hyphenConfig.viewportWidth = 55;
+  hyphenConfig.viewportHeight = 100;
+  hyphenConfig.marginPx = 0;
+  hyphenConfig.breakOnHyphens = true;
+  layout.Reset(hyphenConfig);
+  CompleteLayout(&layout, measurer, 1);
+  ExpectNoEmptyPages(layout);
+  Expect(layout.Pages().size() == 1, "both lines should fit on one page");
+  Expect(layout.Pages()[0].lines.size() == 2, "foo—bar should split across 2 lines");
+  Expect(layout.Pages()[0].lines[0].text[0].text == "foo—", "line 1 should end with dash");
+  Expect(layout.Pages()[0].lines[1].text[0].text == "bar", "line 2 should start with bar");
+
+  hyphenConfig.viewportWidth = 100;
+  layout.Reset(hyphenConfig);
+  CompleteLayout(&layout, measurer, 1);
+  ExpectNoEmptyPages(layout);
+  Expect(layout.Pages()[0].lines.size() == 1, "foo—bar should fit on 1 line when width allows");
+  Expect(layout.Pages()[0].lines[0].text.size() == 2, "line should contain 2 attached tokens");
+  Expect(layout.Pages()[0].lines[0].text[0].x == 0, "first token starts at 0");
+  Expect(layout.Pages()[0].lines[0].text[1].x == 48, "second token attaches directly after first with no extra gap");
+
+  // Paragraph Indent Test
+  document::Document indentBook;
+  document::DocumentBlock indentBlock;
+  indentBlock.kind = document::BlockKind::PARAGRAPH;
+  document::AppendTextRun(&indentBook, &indentBlock, "firstline secondline thirdline", style);
+  indentBook.blocks.push_back(indentBlock);
+
+  layout.SetDocument(&indentBook);
+  layout::Config indentConfig;
+  indentConfig.viewportWidth = 120;
+  indentConfig.viewportHeight = 100;
+  indentConfig.marginPx = 0;
+  indentConfig.paragraphIndentPx = 20;
+  layout.Reset(indentConfig);
+  CompleteLayout(&layout, measurer, 1);
+  ExpectNoEmptyPages(layout);
+  Expect(layout.Pages()[0].lines.size() >= 2, "paragraph should wrap to multiple lines");
+  Expect(layout.Pages()[0].lines[0].text[0].x == 20, "first line should be indented by 20px");
+  Expect(layout.Pages()[0].lines[1].text[0].x == 0, "second line should have no indent");
+
+  // Heading Orphan Protection Test
+  document::Document orphanBook;
+  document::DocumentBlock body1;
+  body1.kind = document::BlockKind::PARAGRAPH;
+  document::AppendTextRun(&orphanBook, &body1, "Body line before heading", style);
+  orphanBook.blocks.push_back(body1);
+
+  document::DocumentBlock heading;
+  heading.kind = document::BlockKind::HEADING;
+  heading.marginAfterPx = 10;
+  document::TextStyle headingStyle = style;
+  headingStyle.fontScalePercent = 150;
+  document::AppendTextRun(&orphanBook, &heading, "Heading Title", headingStyle);
+  orphanBook.blocks.push_back(heading);
+
+  document::DocumentBlock body2;
+  body2.kind = document::BlockKind::PARAGRAPH;
+  document::AppendTextRun(&orphanBook, &body2, "Body content after heading", style);
+  orphanBook.blocks.push_back(body2);
+
+  layout.SetDocument(&orphanBook);
+  layout::Config orphanConfig;
+  orphanConfig.viewportWidth = 300;
+  orphanConfig.viewportHeight = 65; // enough for body1 + heading, but NOT heading + body2
+  orphanConfig.marginPx = 0;
+  orphanConfig.preventHeadingOrphan = true;
+  layout.Reset(orphanConfig);
+  CompleteLayout(&layout, measurer, 1);
+  ExpectNoEmptyPages(layout);
+  Expect(layout.Pages().size() >= 2, "heading should be pushed to page 2 to avoid being orphaned");
+  Expect(layout.Pages()[0].lines.size() == 1, "page 1 should only have body1");
+  Expect(layout.Pages()[1].lines[0].text[0].text == "Heading", "heading should start at top of page 2");
+}
+
+class CountingMeasurer : public layout::TextMeasurer {
+public:
+  mutable int fastCount = 0;
+  mutable int slowCount = 0;
+
+  int FastMeasureAscii(const char *text, std::size_t length,
+                       const document::TextStyle &style) const override {
+    for (std::size_t i = 0; i < length; ++i) {
+      unsigned char c = static_cast<unsigned char>(text[i]);
+      if (c < 0x20 || c > 0x7E)
+        return -1;
+    }
+    ++fastCount;
+    return std::max(1, static_cast<int>(length * 8 * style.fontScalePercent / 100));
+  }
+
+  int Measure(const std::string &text,
+              const document::TextStyle &style) const override {
+    ++slowCount;
+    return std::max(1, static_cast<int>(text.size() * 8 * style.fontScalePercent / 100));
+  }
+
+  int LineHeight(const document::TextStyle &style) const override {
+    return std::max(8, 16 * style.fontScalePercent / 100);
+  }
+};
+
+void TestFastMeasurePath() {
+  // Test default TextMeasurer returns -1 for FastMeasureAscii
+  FakeMeasurer fakeMeasurer;
+  Expect(fakeMeasurer.FastMeasureAscii("test", 4, document::TextStyle()) == -1,
+         "default FastMeasureAscii should return -1");
+
+  // Test IncrementalLayout uses fast path for ASCII and slow path for non-ASCII
+  document::Document doc;
+  document::TextStyle style;
+  style.fontScalePercent = 100;
+
+  document::DocumentBlock block;
+  block.kind = document::BlockKind::PARAGRAPH;
+  document::AppendTextRun(&doc, &block, "Hello world Привет мир", style);
+  doc.blocks.push_back(block);
+
+  layout::IncrementalLayout layout;
+  layout.SetDocument(&doc);
+  layout::Config config;
+  config.viewportWidth = 480;
+  config.viewportHeight = 272;
+  config.marginPx = 10;
+  layout.Reset(config);
+
+  CountingMeasurer countingMeasurer;
+  CompleteLayout(&layout, countingMeasurer, 10);
+  Expect(layout.IsComplete(), "layout should complete");
+  Expect(countingMeasurer.fastCount > 0, "fast path should be used for ASCII tokens");
+  Expect(countingMeasurer.slowCount > 0, "fallback path should be used for non-ASCII Cyrillic tokens");
+}
+
 } // namespace
 
 int main() {
@@ -371,6 +548,8 @@ int main() {
   TestLayoutRestoreKeepsDocumentOffsets();
   TestLayoutHandlesEmptyAndImageOnlyBlocks();
   TestLayoutMakesProgressOnLongTokens();
+  TestLayoutTypographyAndOrphans();
+  TestFastMeasurePath();
   std::cout << "host tests passed\n";
   return 0;
 }

@@ -14,11 +14,11 @@
 
 namespace {
 
-const std::size_t kMaxEncodedImageBytes = 2 * 1024 * 1024;
-const std::size_t kMaxDecodedImageBytes = 2 * 1024 * 1024;
+const std::size_t kMaxEncodedImageBytes = 16 * 1024 * 1024;
+const std::size_t kMaxDecodedImageBytes = 24 * 1024 * 1024;
 const int kMaxDecodedImageDimension = 4096;
 const int kMaxTextureDimension = 512;
-const std::size_t kMaxTextureBytes = 2 * 1024 * 1024;
+const std::size_t kMaxTextureBytes = 4 * 1024 * 1024;
 const std::size_t kMaxEntries = 4;
 
 bool IsSafeImageSurface(const SDL_Surface *surface) {

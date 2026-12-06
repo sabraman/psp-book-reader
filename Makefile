@@ -8,12 +8,13 @@ OBJS = src/core/main.o src/core/debug_logger.o src/core/viewport.o \
        src/renderer/inline_image_cache.o \
        src/parser/html_text_extractor.o src/parser/document_model.o \
        src/parser/css_parser.o src/parser/xhtml_parser.o \
-       src/layout/layout_engine.o src/library/library_manager.o
+       src/layout/layout_engine.o src/layout/async_chapter_loader.o \
+       src/library/library_manager.o
 
 PSPSDK=$(shell psp-config --pspsdk-path 2>/dev/null)
 
 INCDIR = include lib/pugixml lib/miniz $(if $(PSPSDK),$(PSPSDK)/include/SDL2,)
-CFLAGS = -O2 -G0 -Wall -std=c++11
+CFLAGS = -O1 -G0 -Wall -std=c++11
 CXXFLAGS = $(CFLAGS)
 ASFLAGS = $(CFLAGS)
 

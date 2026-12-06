@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common_types.h"
+#include "threading_utils.h"
 #include "viewport.h"
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
@@ -58,9 +59,22 @@ public:
                                  TextStyle style = TextStyle::NORMAL,
                                  float angle = 0.0f);
 
+  static constexpr size_t STYLE_COUNT = 6;
+  static constexpr size_t ASCII_GLYPH_COUNT = 96;
+
+  int asciiGlyphWidths[STYLE_COUNT][ASCII_GLYPH_COUNT];
+  int cachedLineHeights[STYLE_COUNT];
+
+  int FastMeasureToken(const char *text,
+                       TextStyle style = TextStyle::NORMAL) const;
+  int FastMeasureToken(const char *text, size_t length,
+                       TextStyle style = TextStyle::NORMAL) const;
+  const int *GetAsciiGlyphWidths(TextStyle style) const;
+  int GetCachedLineHeight(TextStyle style) const;
+
   int MeasureTextWidth(const char *text, TextStyle style = TextStyle::NORMAL);
   int MeasureTextWidthWithKey(const char *text, uint64_t key, TextStyle style);
-  int GetLineHeight(TextStyle style = TextStyle::NORMAL);
+  int GetLineHeight(TextStyle style = TextStyle::NORMAL) const;
 
   uint64_t GetCacheKey(const char *text, TextStyle style);
 
@@ -101,14 +115,16 @@ private:
 
   void CleanupCache();
   void CloseFonts();
+  void PrecomputeGlyphMetrics();
   TTF_Font *SelectFont(const char *text, TextStyle style) const;
   // Use a combined hash of string + style for faster lookups
   // uint64_t GetCacheKey(const char *text, TextStyle style); // Moved to public
 
-  const size_t MAX_CACHE_SIZE = 120;
-  const size_t MAX_METRICS_CACHE_SIZE = 1000;
+  const size_t MAX_CACHE_SIZE = 1024;
+  const size_t MAX_METRICS_CACHE_SIZE = 4096;
   std::list<uint64_t> lruList;
 
   CachedTexture *GetOrCreateCachedTexture(const char *text, uint64_t key,
                                           TextStyle style);
+  mutable pspepub::RecursiveMutex fontMutex;
 };

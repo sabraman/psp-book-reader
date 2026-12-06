@@ -18,7 +18,7 @@ namespace {
 
 const size_t kMaxEncodedImageBytes = 2 * 1024 * 1024;
 const int kMaxDecodedImageDimension = 4096;
-const size_t kMaxDecodedImageBytes = 2 * 1024 * 1024;
+const size_t kMaxDecodedImageBytes = 24 * 1024 * 1024;
 const size_t kMaxCacheLineBytes = 16 * 1024;
 const size_t kMaxCachedBooks = 2048;
 

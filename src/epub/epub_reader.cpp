@@ -772,6 +772,7 @@ void EpubReader::SetError(const char *message) {
 }
 
 bool EpubReader::Open(const char *path) {
+  pspepub::LockGuard lock(archiveMutex);
   Close();
   if (!path || !*path) {
     SetError("empty EPUB path");
@@ -820,6 +821,7 @@ bool EpubReader::Open(const char *path) {
 }
 
 void EpubReader::Close() {
+  pspepub::LockGuard lock(archiveMutex);
   if (zipArchive) {
     mz_zip_archive *zip = static_cast<mz_zip_archive *>(zipArchive);
     mz_zip_reader_end(zip);
@@ -1129,6 +1131,7 @@ bool EpubReader::ParseContentOpf(const uint8_t *data, size_t size,
 bool EpubReader::ExtractPathToBuffer(const std::string &path, void *buffer,
                                      size_t capacity, size_t maxBytes,
                                      size_t *outSize) const {
+  pspepub::LockGuard lock(archiveMutex);
   if (outSize)
     *outSize = 0;
   if (!zipArchive || path.empty())
@@ -1158,6 +1161,7 @@ bool EpubReader::ExtractPathToBuffer(const std::string &path, void *buffer,
 
 bool EpubReader::ExtractBoundedText(const std::string &path, size_t maxBytes,
                                     std::vector<uint8_t> *out) const {
+  pspepub::LockGuard lock(archiveMutex);
   if (!out)
     return false;
   out->clear();

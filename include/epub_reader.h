@@ -1,6 +1,7 @@
 #pragma once
 
 #include "epub/epub_package.h"
+#include "threading_utils.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -107,4 +108,5 @@ private:
                            size_t *outSize) const;
   bool ExtractBoundedText(const std::string &path, size_t maxBytes,
                           std::vector<uint8_t> *out) const;
+  mutable pspepub::RecursiveMutex archiveMutex;
 };

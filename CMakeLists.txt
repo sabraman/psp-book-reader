@@ -56,6 +56,33 @@ if(PSPEPUB_BUILD_HOST_TESTS)
   if(PkgConfig_FOUND)
     pkg_check_modules(PSPEPUB_SDL2 QUIET sdl2)
   endif()
+
+  find_package(Threads REQUIRED)
+  add_executable(pspepub_async_tests
+    tests/async/async_chapter_loader_test.cpp
+    src/layout/async_chapter_loader.cpp
+    src/core/debug_logger.cpp
+    src/storage/app_paths.cpp
+    src/epub/epub_reader.cpp
+    lib/pugixml/pugixml.cpp
+    lib/miniz/miniz.c
+    src/parser/html_text_extractor.cpp
+    src/parser/document_model.cpp
+    src/parser/css_parser.cpp
+    src/parser/xhtml_parser.cpp
+    src/layout/layout_engine.cpp
+  )
+  target_include_directories(pspepub_async_tests PRIVATE
+    include lib/pugixml lib/miniz ${PSPEPUB_SDL2_INCLUDE_DIRS})
+  target_link_directories(pspepub_async_tests PRIVATE
+    ${PSPEPUB_SDL2_LIBRARY_DIRS})
+  target_link_libraries(pspepub_async_tests PRIVATE Threads::Threads ${PSPEPUB_SDL2_LIBRARIES})
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(pspepub_async_tests PRIVATE -Wall -Wextra -Wpedantic)
+  endif()
+  add_test(NAME pspepub_async_tests COMMAND pspepub_async_tests
+    "${CMAKE_SOURCE_DIR}/books/old-epub-without-images.epub")
+
   if(PSPEPUB_SDL2_FOUND)
     add_executable(pspepub_input_tests
       tests/input/input_handler_test.cpp

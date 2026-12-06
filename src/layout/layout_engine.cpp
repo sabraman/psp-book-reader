@@ -62,6 +62,22 @@ bool IsCombiningMark(uint32_t codepoint) {
          (codepoint >= 0xFE20u && codepoint <= 0xFE2Fu);
 }
 
+bool IsHyphenOrDash(uint32_t codepoint) {
+  return codepoint == '-' ||       // ASCII 0x2D
+         codepoint == 0x2010u ||   // Hyphen U+2010
+         codepoint == 0x2013u ||   // En-dash U+2013
+         codepoint == 0x2014u;     // Em-dash U+2014
+}
+
+bool HasWordChar(const std::string &token) {
+  for (std::size_t i = 0; i < token.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(token[i]);
+    if (c != '-' && c != ' ' && c != '\t')
+      return true;
+  }
+  return false;
+}
+
 uint32_t IncrementVisibleOffset(uint32_t offset) {
   if (offset == std::numeric_limits<uint32_t>::max())
     return offset;
@@ -116,7 +132,7 @@ IncrementalLayout::IncrementalLayout()
     : document_(nullptr), blockIndex_(0), tokenIndex_(0), preparedBlock_(0),
       blockPrepared_(false), complete_(true), targetVisibleOffset_(0),
       currentY_(0), currentLineWidth_(0), currentLineHeight_(0),
-      currentLineVisibleStart_(0) {}
+      currentLineVisibleStart_(0), firstLineOfBlock_(true) {}
 
 void IncrementalLayout::SetDocument(const document::Document *document) {
   document_ = document;
@@ -134,6 +150,7 @@ void IncrementalLayout::Reset(const Config &config,
       std::max(0, std::min(200, (smallestViewport - 1) / 2));
   config_.marginPx =
       std::max(0, std::min(maximumMargin, config_.marginPx));
+  config_.paragraphIndentPx = std::max(0, config_.paragraphIndentPx);
   config_.fontScale = std::max(0.5f, std::min(4.0f, config_.fontScale));
   config_.lineSpacing = std::max(0.8f, std::min(3.0f, config_.lineSpacing));
   config_.paragraphSpacing = std::max(0.0f, std::min(3.0f, config_.paragraphSpacing));
@@ -143,6 +160,7 @@ void IncrementalLayout::Reset(const Config &config,
   tokenIndex_ = 0;
   preparedBlock_ = 0;
   blockPrepared_ = false;
+  firstLineOfBlock_ = true;
   complete_ = document_ == nullptr || document_->blocks.empty();
   targetVisibleOffset_ = targetVisibleOffset;
   currentY_ = config_.marginPx;
@@ -206,6 +224,24 @@ void IncrementalLayout::SplitRun(const document::TextRun &run) {
       tokenWhitespace = false;
       if (breakPoint)
         flush();
+    } else if (config_.breakOnHyphens && IsHyphenOrDash(codepoint) &&
+               HasWordChar(token)) {
+      token.append(run.text, i, length);
+      while (i + length < run.text.size()) {
+        uint32_t nextCp = 0;
+        std::size_t nextLen = 0;
+        if (Decode(run.text, i + length, &nextCp, &nextLen) &&
+            IsHyphenOrDash(nextCp)) {
+          token.append(run.text, i + length, nextLen);
+          codepointOffset = IncrementVisibleOffset(codepointOffset);
+          i += nextLen;
+        } else {
+          break;
+        }
+      }
+      flush();
+      tokenOffset = IncrementVisibleOffset(codepointOffset);
+      tokenWhitespace = false;
     } else {
       if (token.empty()) {
         tokenOffset = codepointOffset;
@@ -222,6 +258,7 @@ void IncrementalLayout::SplitRun(const document::TextRun &run) {
 void IncrementalLayout::PrepareBlock() {
   tokens_.clear();
   tokenIndex_ = 0;
+  firstLineOfBlock_ = true;
   if (!document_ || blockIndex_ >= document_->blocks.size()) {
     complete_ = true;
     return;
@@ -229,6 +266,24 @@ void IncrementalLayout::PrepareBlock() {
   preparedBlock_ = blockIndex_;
   blockPrepared_ = true;
   const document::DocumentBlock &block = document_->blocks[blockIndex_];
+
+  if (config_.preventHeadingOrphan &&
+      block.kind == document::BlockKind::HEADING &&
+      !pages_.empty() && !pages_.back().lines.empty()) {
+    int headingScale = 120;
+    if (!block.runs.empty() && block.runs[0].style.fontScalePercent > 0)
+      headingScale = block.runs[0].style.fontScalePercent;
+    const int estHeadingHeight = (18 * headingScale) / 100;
+    const int estBodyHeight = 18;
+    const int requiredHeight = estHeadingHeight +
+                               LineAdvance(estHeadingHeight, config_.lineSpacing) +
+                               block.marginAfterPx + estBodyHeight;
+    const int pageBottom = config_.viewportHeight - config_.marginPx;
+    if (currentY_ + requiredHeight > pageBottom) {
+      FinishPage();
+    }
+  }
+
   if (block.hidden || block.kind == document::BlockKind::BREAK ||
       block.kind == document::BlockKind::IMAGE ||
       block.kind == document::BlockKind::HORIZONTAL_RULE) {
@@ -255,6 +310,7 @@ void IncrementalLayout::FinishPage() {
 void IncrementalLayout::FinishLine(const TextMeasurer &measurer) {
   if (currentLineText_.empty() && currentLineImages_.empty())
     return;
+  firstLineOfBlock_ = false;
   if (pages_.empty())
     pages_.push_back(Page());
 
@@ -307,6 +363,7 @@ void IncrementalLayout::FinishBlock(const TextMeasurer &measurer) {
   }
   ++blockIndex_;
   blockPrepared_ = false;
+  firstLineOfBlock_ = true;
   tokens_.clear();
   tokenIndex_ = 0;
 }
@@ -354,7 +411,12 @@ bool IncrementalLayout::AddToken(const Token &token,
   const int contentWidth = ContentWidth();
   if (token.text.empty())
     return true;
-  const int width = std::max(1, measurer.Measure(token.text, token.style));
+  int width = measurer.FastMeasureAscii(token.text.data(), token.text.size(),
+                                        token.style);
+  if (width < 0)
+    width = std::max(1, measurer.Measure(token.text, token.style));
+  else
+    width = std::max(1, width);
   const int height = std::max(1, measurer.LineHeight(token.style));
   const bool lineEmpty = currentLineText_.empty() && currentLineImages_.empty();
   if (token.whitespace && lineEmpty)
@@ -367,6 +429,18 @@ bool IncrementalLayout::AddToken(const Token &token,
              DoesNotFit(currentY_, height,
                         config_.viewportHeight - config_.marginPx))
       FinishPage();
+
+    if (firstLineOfBlock_ && document_ &&
+        blockIndex_ < document_->blocks.size()) {
+      const document::DocumentBlock &block = document_->blocks[blockIndex_];
+      if (block.kind == document::BlockKind::PARAGRAPH &&
+          config_.paragraphIndentPx > 0 &&
+          (config_.alignment == document::TextAlignment::LEFT ||
+           config_.alignment == document::TextAlignment::JUSTIFY)) {
+        const int maxIndent = ContentWidth() / 2;
+        currentLineWidth_ = std::min(config_.paragraphIndentPx, maxIndent);
+      }
+    }
   }
 
   if (lineEmpty && width > contentWidth) {

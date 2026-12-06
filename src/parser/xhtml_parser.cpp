@@ -17,6 +17,7 @@ struct Context {
   bool hidden = false;
   bool preformatted = false;
   std::string anchor;
+  int listIndex = 0;
 };
 
 std::string Lower(std::string value) {
@@ -442,6 +443,8 @@ bool XhtmlParser::Parse(const std::string &xhtml, Document *out,
     }
 
     if (closing) {
+      if (tag == "html")
+        break;
       if (tag == "p" || IsBlockTag(tag) || HeadingLevel(tag) > 0)
         currentBlock = -1;
       for (std::size_t i = stack.size(); i > 0; --i) {
@@ -504,7 +507,8 @@ bool XhtmlParser::Parse(const std::string &xhtml, Document *out,
     context.element = element;
     context.computed = computed;
     context.hidden = (!stack.empty() && stack.back().hidden) || computed.displayNone ||
-                     tag == "script" || tag == "style" || tag == "head";
+                     tag == "script" || tag == "style" || tag == "head" ||
+                     attributes.find("hidden") != attributes.end();
     context.preformatted = (!stack.empty() && stack.back().preformatted) || tag == "pre";
     context.textStyle = TextStyleFromComputed(computed, attributes.find("xml:lang") != attributes.end()
                                                          ? attributes.find("xml:lang")->second
@@ -516,6 +520,17 @@ bool XhtmlParser::Parse(const std::string &xhtml, Document *out,
       anchor = attributes.find("name");
     if (anchor != attributes.end())
       context.anchor = anchor->second;
+
+    if (tag == "ol") {
+      std::map<std::string, std::string>::const_iterator startAttr =
+          attributes.find("start");
+      if (startAttr != attributes.end()) {
+        char *end = nullptr;
+        const long val = std::strtol(startAttr->second.c_str(), &end, 10);
+        if (end && end != startAttr->second.c_str() && val > 0)
+          context.listIndex = static_cast<int>(val) - 1;
+      }
+    }
 
     if (stack.size() >= options.maxStackDepth) {
       lastError_ = "XHTML nesting exceeds stack limit";
@@ -570,7 +585,18 @@ bool XhtmlParser::Parse(const std::string &xhtml, Document *out,
           ++listLevel;
       currentBlock = ensureBlock(kind, computed, context.anchor, headingLevel, listLevel);
       if (tag == "li" && currentBlock >= 0) {
-        const std::string marker = "• ";
+        std::string marker = "• ";
+        for (std::size_t i = stack.size(); i > 0; --i) {
+          if (stack[i - 1].tag == "ol") {
+            ++stack[i - 1].listIndex;
+            marker = std::to_string(stack[i - 1].listIndex) + ". ";
+            break;
+          }
+          if (stack[i - 1].tag == "ul") {
+            marker = "• ";
+            break;
+          }
+        }
         AppendTextRun(out, &out->blocks[static_cast<std::size_t>(currentBlock)],
                       marker, context.textStyle);
       }

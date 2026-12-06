@@ -14,12 +14,15 @@ struct Config {
   int viewportHeight = 272;
   bool tate = false;
   int marginPx = 24;
+  int paragraphIndentPx = 0;
   float fontScale = 1.0f;
   float lineSpacing = 1.25f;
   float paragraphSpacing = 0.35f;
   document::TextAlignment alignment = document::TextAlignment::LEFT;
   bool embeddedStyle = true;
   bool hyphenation = false;
+  bool preventHeadingOrphan = true;
+  bool breakOnHyphens = true;
   document::TextDirection direction = document::TextDirection::AUTO;
   uint32_t fontProfileVersion = 1;
 };
@@ -30,6 +33,13 @@ public:
   virtual int Measure(const std::string &text,
                       const document::TextStyle &style) const = 0;
   virtual int LineHeight(const document::TextStyle &style) const = 0;
+  virtual int FastMeasureAscii(const char *text, std::size_t length,
+                               const document::TextStyle &style) const {
+    (void)text;
+    (void)length;
+    (void)style;
+    return -1;
+  }
 };
 
 struct PositionedText {
@@ -109,6 +119,7 @@ private:
   uint32_t currentLineVisibleStart_;
   std::vector<PositionedText> currentLineText_;
   std::vector<PositionedImage> currentLineImages_;
+  bool firstLineOfBlock_;
 
   int ContentWidth() const;
   int ContentHeight() const;

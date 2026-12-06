@@ -69,7 +69,10 @@ std::string JoinFontPath(const std::string &directory, const char *filename) {
 
 TextRenderer::TextRenderer()
     : renderer(nullptr), viewport(ViewportOrientation::Landscape),
-      fontScale(kDefaultFontScale), currentMode(FontMode::SMART) {}
+      fontScale(kDefaultFontScale), currentMode(FontMode::SMART) {
+  std::memset(asciiGlyphWidths, 0, sizeof(asciiGlyphWidths));
+  std::memset(cachedLineHeights, 0, sizeof(cachedLineHeights));
+}
 
 TextRenderer::~TextRenderer() { Shutdown(); }
 
@@ -111,6 +114,7 @@ static bool HasWideChars(const char *text) {
 }
 
 void TextRenderer::Shutdown() {
+  pspepub::LockGuard lock(fontMutex);
   CleanupCache();
   ClearMetricsCache();
   CloseFonts();
@@ -128,6 +132,8 @@ void TextRenderer::CloseFonts() {
   }
   fonts.clear();
   fallbackFonts.clear();
+  std::memset(asciiGlyphWidths, 0, sizeof(asciiGlyphWidths));
+  std::memset(cachedLineHeights, 0, sizeof(cachedLineHeights));
 }
 
 void TextRenderer::SetFontAssetDirectory(const std::string &directory) {
@@ -167,14 +173,17 @@ void TextRenderer::ClearMetricsCache() {
 }
 
 void TextRenderer::SetFontMode(FontMode mode) {
+  pspepub::LockGuard lock(fontMutex);
   if (currentMode != mode) {
     currentMode = mode;
     ClearCache();
     ClearMetricsCache();
+    PrecomputeGlyphMetrics();
   }
 }
 
 bool TextRenderer::LoadFont(float scale) {
+  pspepub::LockGuard lock(fontMutex);
   const float safeScale = SanitizeFontScale(scale);
   if (fontScale == safeScale && IsValid())
     return true;
@@ -217,7 +226,43 @@ bool TextRenderer::LoadFont(float scale) {
   loadOne(TextStyle::TITLE, 34);
   loadOne(TextStyle::SMALL, 14);
 
+  PrecomputeGlyphMetrics();
+
   return !fonts.empty() || !fallbackFonts.empty();
+}
+
+void TextRenderer::PrecomputeGlyphMetrics() {
+  for (size_t s = 0; s < STYLE_COUNT; ++s) {
+    TextStyle style = static_cast<TextStyle>(s);
+    TTF_Font *font = SelectFont(nullptr, style);
+    if (!font) {
+      cachedLineHeights[s] = 0;
+      for (size_t i = 0; i < ASCII_GLYPH_COUNT; ++i) {
+        asciiGlyphWidths[s][i] = 0;
+      }
+      continue;
+    }
+
+    cachedLineHeights[s] = TTF_FontHeight(font);
+
+    for (size_t i = 0; i < ASCII_GLYPH_COUNT; ++i) {
+      int c = static_cast<int>(0x20 + i);
+      int minx = 0, maxx = 0, miny = 0, maxy = 0, advance = 0;
+      if (TTF_GlyphMetrics(font, static_cast<Uint16>(c), &minx, &maxx, &miny,
+                           &maxy, &advance) == 0 &&
+          advance > 0) {
+        asciiGlyphWidths[s][i] = advance;
+      } else {
+        char buf[2] = {static_cast<char>(c), '\0'};
+        int w = 0, h = 0;
+        if (TTF_SizeUTF8(font, buf, &w, &h) == 0 && w >= 0) {
+          asciiGlyphWidths[s][i] = w;
+        } else {
+          asciiGlyphWidths[s][i] = 0;
+        }
+      }
+    }
+  }
 }
 
 TTF_Font *TextRenderer::SelectFont(const char *text, TextStyle style) const {
@@ -271,6 +316,7 @@ void TextRenderer::RenderText(const char *text, int x, int y, uint32_t color,
 
 TextRenderer::CachedTexture *TextRenderer::GetOrCreateCachedTexture(
     const char *text, uint64_t key, TextStyle style) {
+  pspepub::LockGuard lock(fontMutex);
   if (!renderer || !IsRenderableText(text))
     return nullptr;
 
@@ -424,12 +470,100 @@ void TextRenderer::RenderTextCenteredWithKey(const char *text, uint64_t key,
   }
 }
 
+int TextRenderer::FastMeasureToken(const char *text, TextStyle style) const {
+  if (!text || text[0] == '\0')
+    return 0;
+
+  const size_t s = static_cast<size_t>(style);
+  if (s >= STYLE_COUNT || cachedLineHeights[s] == 0)
+    return -1;
+
+  const int *widths = asciiGlyphWidths[s];
+  int totalWidth = 0;
+  const unsigned char *p = reinterpret_cast<const unsigned char *>(text);
+
+  while (*p) {
+    unsigned char c = *p++;
+    if (c < 0x20 || c > 0x7E)
+      return -1;
+    totalWidth += widths[c - 0x20];
+  }
+  return totalWidth;
+}
+
+int TextRenderer::FastMeasureToken(const char *text, size_t length,
+                                   TextStyle style) const {
+  if (!text || length == 0)
+    return 0;
+
+  const size_t s = static_cast<size_t>(style);
+  if (s >= STYLE_COUNT || cachedLineHeights[s] == 0)
+    return -1;
+
+  const int *widths = asciiGlyphWidths[s];
+  int totalWidth = 0;
+
+  size_t i = 0;
+  for (; i + 4 <= length; i += 4) {
+    unsigned char c0 = static_cast<unsigned char>(text[i]);
+    unsigned char c1 = static_cast<unsigned char>(text[i + 1]);
+    unsigned char c2 = static_cast<unsigned char>(text[i + 2]);
+    unsigned char c3 = static_cast<unsigned char>(text[i + 3]);
+
+    if (c0 < 0x20 || c0 > 0x7E ||
+        c1 < 0x20 || c1 > 0x7E ||
+        c2 < 0x20 || c2 > 0x7E ||
+        c3 < 0x20 || c3 > 0x7E) {
+      return -1;
+    }
+
+    totalWidth += widths[c0 - 0x20] +
+                  widths[c1 - 0x20] +
+                  widths[c2 - 0x20] +
+                  widths[c3 - 0x20];
+  }
+
+  for (; i < length; ++i) {
+    unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c < 0x20 || c > 0x7E)
+      return -1;
+    totalWidth += widths[c - 0x20];
+  }
+
+  return totalWidth;
+}
+
+const int *TextRenderer::GetAsciiGlyphWidths(TextStyle style) const {
+  size_t s = static_cast<size_t>(style);
+  return (s < STYLE_COUNT) ? asciiGlyphWidths[s] : nullptr;
+}
+
+int TextRenderer::GetCachedLineHeight(TextStyle style) const {
+  size_t s = static_cast<size_t>(style);
+  return (s < STYLE_COUNT) ? cachedLineHeights[s] : 0;
+}
+
 int TextRenderer::MeasureTextWidth(const char *text, TextStyle style) {
+  if (!text || text[0] == '\0')
+    return 0;
+
+  int fastWidth = FastMeasureToken(text, style);
+  if (fastWidth >= 0)
+    return fastWidth;
+
   return MeasureTextWidthWithKey(text, GetCacheKey(text, style), style);
 }
 
 int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
                                           TextStyle style) {
+  if (!text || text[0] == '\0')
+    return 0;
+
+  int fastWidth = FastMeasureToken(text, style);
+  if (fastWidth >= 0)
+    return fastWidth;
+
+  pspepub::LockGuard lock(fontMutex);
   if (!IsRenderableText(text))
     return 0;
 
@@ -465,7 +599,12 @@ int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
   return 0;
 }
 
-int TextRenderer::GetLineHeight(TextStyle style) {
+int TextRenderer::GetLineHeight(TextStyle style) const {
+  size_t s = static_cast<size_t>(style);
+  if (s < STYLE_COUNT && cachedLineHeights[s] > 0)
+    return cachedLineHeights[s];
+
+  pspepub::LockGuard lock(fontMutex);
   TTF_Font *font = SelectFont(nullptr, style);
   if (!font)
     return 0;

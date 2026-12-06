@@ -11,9 +11,9 @@
 
 namespace {
 
-const size_t kMaxEncodedImageBytes = 2 * 1024 * 1024;
+const size_t kMaxEncodedImageBytes = 16 * 1024 * 1024;
 const int kMaxDecodedImageDimension = 4096;
-const size_t kMaxDecodedImageBytes = 2 * 1024 * 1024;
+const size_t kMaxDecodedImageBytes = 24 * 1024 * 1024;
 const int kMaxTextureDimension = 512;
 
 bool IsSafeImageSurface(const SDL_Surface *surface) {
