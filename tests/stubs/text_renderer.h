@@ -31,3 +31,12 @@ static_assert((int)FontMode::SMART == 0, "FontMode stub out of sync");
 static_assert((int)FontMode::INTER_ONLY == 1, "FontMode stub out of sync");
 static_assert((int)FontMode::FALLBACK_ONLY == 2,
               "FontMode stub out of sync");
+
+// TextFlag mirrors include/text_renderer.h the same way.
+enum TextFlag : unsigned char {
+  TEXT_FLAG_BOLD = 1,
+  TEXT_FLAG_ITALIC = 2,
+};
+
+static_assert(TEXT_FLAG_BOLD == 1, "TextFlag stub out of sync");
+static_assert(TEXT_FLAG_ITALIC == 2, "TextFlag stub out of sync");

@@ -29,6 +29,22 @@ static bool FileExists(const std::string &path) {
   return true;
 }
 
+// File size or -1 when it cannot be determined. Used to bound
+// user-supplied variant font files before handing them to
+// FreeType on the tiny PSP heap.
+static long FileSize(const std::string &path) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f)
+    return -1;
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    return -1;
+  }
+  long size = ftell(f);
+  fclose(f);
+  return size;
+}
+
 // Font files live next to the executable (fonts/ in the release
 // layout), but a bare relative path only works when the loader's
 // working directory happens to be the app directory. The pure
@@ -67,6 +83,17 @@ static std::string BaseCandidate(const std::string &relative) {
   return JoinBasePath(BasePathString(), relative);
 }
 
+static_assert(TTF_STYLE_BOLD == TEXT_FLAG_BOLD,
+              "SDL_ttf style bits out of sync with TextFlag");
+static_assert(TTF_STYLE_ITALIC == TEXT_FLAG_ITALIC,
+              "SDL_ttf style bits out of sync with TextFlag");
+
+// Wide-char detection only matters in SMART mode; the reader locks
+// INTER_ONLY/FALLBACK_ONLY per book, so skip the scan there.
+static bool WideForMode(FontMode mode, const char *text) {
+  return mode == FontMode::SMART && text ? HasWideChars(text) : false;
+}
+
 void TextRenderer::Shutdown() {
   CleanupCache();
   ClearMetricsCache();
@@ -82,6 +109,15 @@ void TextRenderer::CloseFonts() {
   for (auto &pair : fallbackFonts) {
     if (pair.second)
       TTF_CloseFont(pair.second);
+  }
+  for (int f = 0; f < 2; f++) {
+    for (int s = 0; s < kTextStyleCount; s++) {
+      for (int v = 0; v < 4; v++) {
+        if (variantFonts[f][s][v])
+          TTF_CloseFont(variantFonts[f][s][v]);
+        variantFonts[f][s][v] = nullptr;
+      }
+    }
   }
   fonts.clear();
   fallbackFonts.clear();
@@ -126,13 +162,30 @@ bool TextRenderer::IsValid() const {
 }
 
 TTF_Font *TextRenderer::SelectFont(TextStyle style, const char *text) const {
-  // Wide-char detection only matters in SMART mode; the reader locks
-  // INTER_ONLY/FALLBACK_ONLY per book, so skip the scan there.
-  bool wide = (currentMode == FontMode::SMART && text)
-                  ? HasWideChars(text)
-                  : false;
   return PickFontFromMaps<TTF_Font *>(fonts, fallbackFonts, style,
-                                     currentMode, wide);
+                                     currentMode,
+                                     WideForMode(currentMode, text));
+}
+
+TTF_Font *TextRenderer::SelectVariantFont(TextStyle style, const char *text,
+                                          unsigned char flags) const {
+  int variant = flags & 3;
+  int s = (int)style;
+  if (variant == 0 || s < 0 || s >= kTextStyleCount)
+    return nullptr;
+  bool wide = WideForMode(currentMode, text);
+  int preferred = (currentMode == FontMode::FALLBACK_ONLY ||
+                   (currentMode == FontMode::SMART && wide))
+                      ? 1
+                      : 0;
+  const std::unordered_map<TextStyle, TTF_Font *> &preferredRegulars =
+      preferred == 0 ? fonts : fallbackFonts;
+  bool preferredRegularUsable =
+      FindFont<TTF_Font *>(preferredRegulars, style) != nullptr ||
+      FindFont<TTF_Font *>(preferredRegulars, TextStyle::NORMAL) != nullptr;
+  return PickVariantFont(variantFonts[preferred][s][variant],
+                         variantFonts[1 - preferred][s][variant],
+                         preferredRegularUsable, variant);
 }
 
 bool TextRenderer::LoadFont(float scale) {
@@ -153,10 +206,43 @@ bool TextRenderer::LoadFont(float scale) {
   DebugLogger::Log("Loading primary font from %s", primaryPath.c_str());
   DebugLogger::Log("Loading fallback font from %s", fallbackPath.c_str());
 
+  // Probe variant files once per process: resolve paths, check
+  // presence and size (bounded: a multi-MB user font must not be
+  // handed to FreeType six times on the PSP heap), cache all of it
+  // across scale changes. Default installs without variant files
+  // pay this once, then zero probes per LoadFont.
+  if (!variantProbed) {
+    variantProbed = true;
+    for (int variant = 1; variant < 4; variant++) {
+      for (int family = 0; family < 2; family++) {
+        std::string fileName = VariantFileName(family, variant);
+        std::string resolved = ResolveFontFile(fileName.c_str());
+        std::string alt = BaseCandidate("fonts/" + fileName);
+        variantResolved[family][variant] = resolved;
+        variantAlt[family][variant] = alt;
+        bool resolvedExists = FileExists(resolved);
+        bool altExists = alt != resolved && FileExists(alt);
+        if (!resolvedExists && !altExists)
+          continue;
+        const std::string &probePath = resolvedExists ? resolved : alt;
+        long size = FileSize(probePath);
+        if (size <= 0 || size > 8 * 1024 * 1024) {
+          DebugLogger::Log("Skipping font variant %s: size %ld out of "
+                           "bounds",
+                           probePath.c_str(), size);
+          continue;
+        }
+        variantPresent[family][variant] = true;
+      }
+    }
+  }
+
   auto loadOne = [&](TextStyle style, int baseSize) {
     int size = (int)(baseSize * fontScale);
     if (size < 8)
       size = 8;
+    if (size > 256)
+      size = 256;
 
     fonts[style] = TTF_OpenFont(primaryPath.c_str(), size);
     if (!fonts[style] && primaryAlt != primaryPath)
@@ -174,6 +260,32 @@ bool TextRenderer::LoadFont(float scale) {
       DebugLogger::Log("Failed loading fallback font %d (%s; %s): %s",
                        (int)style, fallbackPath.c_str(),
                        fallbackAlt.c_str(), TTF_GetError());
+    }
+
+    // Optional user-supplied variant faces (fonts/Inter-Bold.ttf
+    // etc.), probed once in LoadFont above. Missing variants fall
+    // back to synthetic styling at render time. TITLE/SMALL are
+    // UI/metadata styles that never carry flags; loading their
+    // variants would only spend PSP heap.
+    if (style == TextStyle::TITLE || style == TextStyle::SMALL)
+      return;
+    for (int variant = 1; variant < 4; variant++) {
+      for (int family = 0; family < 2; family++) {
+        if (!variantPresent[family][variant])
+          continue;
+        const std::string &resolved = variantResolved[family][variant];
+        const std::string &alt = variantAlt[family][variant];
+        TTF_Font *font = TTF_OpenFont(resolved.c_str(), size);
+        if (!font && alt != resolved)
+          font = TTF_OpenFont(alt.c_str(), size);
+        variantFonts[family][(int)style][variant] = font;
+        if (!font) {
+          DebugLogger::Log("Failed loading font variant %d for style "
+                           "%d (%s; %s): %s",
+                           variant, (int)style, resolved.c_str(),
+                           alt.c_str(), TTF_GetError());
+        }
+      }
     }
   };
 
@@ -193,32 +305,33 @@ bool TextRenderer::LoadFont(float scale) {
   return IsValid();
 }
 
-uint64_t TextRenderer::GetCacheKey(const char *text, TextStyle style) {
-  uint64_t hash = 14695981039346656037ULL;
-  hash ^= (uint64_t)style;
-  hash *= 1099511628211ULL;
-  hash ^= (uint64_t)currentMode;
-  hash *= 1099511628211ULL;
-  const unsigned char *u = (const unsigned char *)text;
-  while (*u) {
-    hash ^= *u++;
-    hash *= 1099511628211ULL;
-  }
-  return hash;
+uint64_t TextRenderer::GetCacheKey(const char *text, TextStyle style,
+                                   unsigned char flags) {
+  return FontCacheHash(text, style, currentMode, flags);
 }
 
 void TextRenderer::RenderText(const char *text, int x, int y, uint32_t color,
-                              TextStyle style, float angle) {
-  RenderTextWithKey(text, GetCacheKey(text, style), x, y, color, style, angle);
+                              TextStyle style, float angle,
+                              unsigned char flags) {
+  RenderTextWithKey(text, GetCacheKey(text, style, flags), x, y, color,
+                    style, angle, flags);
 }
 
 void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
                                      int y, uint32_t color, TextStyle style,
-                                     float angle) {
+                                     float angle, unsigned char flags) {
   if (!renderer || !text || text[0] == '\0')
     return;
+  flags &= 3;
 
-  TTF_Font *font = SelectFont(style, text);
+  TTF_Font *font = nullptr;
+  bool synthetic = false;
+  if (flags != 0) {
+    font = SelectVariantFont(style, text, flags);
+    synthetic = font == nullptr;
+  }
+  if (!font)
+    font = SelectFont(style, text);
 
   if (!font)
     return;
@@ -244,7 +357,14 @@ void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
     }
 
     SDL_Color white = {255, 255, 255, 255};
+    int savedStyle = 0;
+    if (synthetic) {
+      savedStyle = TTF_GetFontStyle(font);
+      TTF_SetFontStyle(font, SyntheticStyleForFlags(flags, savedStyle));
+    }
     SDL_Surface *surface = TTF_RenderUTF8_Blended(font, text, white);
+    if (synthetic)
+      TTF_SetFontStyle(font, savedStyle);
     if (!surface)
       return;
 
@@ -281,32 +401,38 @@ void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
 }
 
 void TextRenderer::RenderTextCentered(const char *text, int y, uint32_t color,
-                                      TextStyle style, float angle) {
-  RenderTextCenteredWithKey(text, GetCacheKey(text, style), y, color, style,
-                            angle);
+                                      TextStyle style, float angle,
+                                      unsigned char flags) {
+  RenderTextCenteredWithKey(text, GetCacheKey(text, style, flags), y, color,
+                            style, angle, flags);
 }
 
 void TextRenderer::RenderTextCenteredWithKey(const char *text, uint64_t key,
                                              int y, uint32_t color,
-                                             TextStyle style, float angle) {
-  int width = MeasureTextWidthWithKey(text, key, style);
+                                             TextStyle style, float angle,
+                                             unsigned char flags) {
+  int width = MeasureTextWidthWithKey(text, key, style, flags);
   if (angle != 0.0f) {
     int tx = (272 - width) / 2;
-    RenderTextWithKey(text, key, 480 - y, tx, color, style, angle);
+    RenderTextWithKey(text, key, 480 - y, tx, color, style, angle, flags);
   } else {
     int x = (480 - width) / 2;
-    RenderTextWithKey(text, key, x, y, color, style, 0.0f);
+    RenderTextWithKey(text, key, x, y, color, style, 0.0f, flags);
   }
 }
 
-int TextRenderer::MeasureTextWidth(const char *text, TextStyle style) {
-  return MeasureTextWidthWithKey(text, GetCacheKey(text, style), style);
+int TextRenderer::MeasureTextWidth(const char *text, TextStyle style,
+                                   unsigned char flags) {
+  return MeasureTextWidthWithKey(text, GetCacheKey(text, style, flags),
+                                 style, flags);
 }
 
 int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
-                                          TextStyle style) {
+                                          TextStyle style,
+                                          unsigned char flags) {
   if (!text || text[0] == '\0')
     return 0;
+  flags &= 3;
 
   auto it = metricsCache.find(key);
   if (it != metricsCache.end()) {
@@ -317,13 +443,28 @@ int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
     return it->second.width;
   }
 
-  TTF_Font *font = SelectFont(style, text);
+  TTF_Font *font = nullptr;
+  bool synthetic = false;
+  if (flags != 0) {
+    font = SelectVariantFont(style, text, flags);
+    synthetic = font == nullptr;
+  }
+  if (!font)
+    font = SelectFont(style, text);
 
   if (!font)
     return 0;
 
+  int savedStyle = 0;
+  if (synthetic) {
+    savedStyle = TTF_GetFontStyle(font);
+    TTF_SetFontStyle(font, SyntheticStyleForFlags(flags, savedStyle));
+  }
   int w, h;
-  if (TTF_SizeUTF8(font, text, &w, &h) == 0) {
+  int sizeRc = TTF_SizeUTF8(font, text, &w, &h);
+  if (synthetic)
+    TTF_SetFontStyle(font, savedStyle);
+  if (sizeRc == 0) {
     // Evict if metrics cache full
     if (metricsCache.size() >= MAX_METRICS_CACHE_SIZE &&
         !metricsLruList.empty()) {
