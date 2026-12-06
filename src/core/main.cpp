@@ -23,6 +23,7 @@ static PowerMode currentPowerMode = POWER_MODE_BALANCED;
 #include <psppower.h>
 #include <psprtc.h>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 // PSP Screen Dimensions
@@ -215,6 +216,8 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
   }
 
   int stepY = (int)(baseHeight * spacingMult);
+  if (stepY < 1)
+    stepY = 1; // no-font installs must degrade, not divide by zero
   linesPerPage = availableHeight / stepY;
   if (linesPerPage < 1)
     linesPerPage = 1;
@@ -371,8 +374,39 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
 
 int main(int argc, char *argv[]) {
   printf("PSP-BookReader: main() starting...\n");
+  // Anchor relative asset paths (fonts/, books/, settings) at the
+  // EBOOT's own directory, before opening the debug log so the log
+  // also lands there. PSP loaders do not guarantee that cwd is the
+  // app directory, and the PSP SDL_GetBasePath() is cwd-based, so
+  // without this every asset lookup depends on the loader. Note
+  // this is a layout migration for installs that kept books/fonts
+  // in the loader's cwd: those now resolve under the EBOOT dir
+  // (the canonical release layout) — see README. The extracted
+  // directory is also handed to TextRenderer as a font base-path
+  // fallback independent of chdir success.
+  std::string exeDir;
+  bool chdirAttempted = false;
+  bool chdirOk = false;
+  if (argc > 0 && argv && argv[0]) {
+    std::string exePath(argv[0]);
+    std::string::size_type slash = exePath.find_last_of("/\\");
+    if (slash != std::string::npos) {
+      exeDir = slash == 0 ? "/" : exePath.substr(0, slash);
+      chdirAttempted = true;
+      chdirOk = chdir(exeDir.c_str()) == 0;
+    }
+  }
   DebugLogger::Init();
   DebugLogger::Log("App starting...");
+  if (chdirAttempted) {
+    if (chdirOk) {
+      DebugLogger::Log("Working directory: %s", exeDir.c_str());
+    } else {
+      DebugLogger::Log("chdir to %s failed; keeping loader cwd "
+                       "(exe dir retained for font lookup)",
+                       exeDir.c_str());
+    }
+  }
   SettingsManager::Get().Load();
   DebugLogger::Log("Settings Loaded");
 
@@ -407,6 +441,8 @@ int main(int argc, char *argv[]) {
 
   printf("Initializing TextRenderer...\n");
   TextRenderer renderer;
+  if (!exeDir.empty())
+    renderer.SetExecutableDir(exeDir.c_str());
   renderer.Initialize(sdlRenderer);
   printf("Loading fonts...\n");
   if (!renderer.LoadFont(1.0f)) {

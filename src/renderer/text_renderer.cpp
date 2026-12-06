@@ -1,10 +1,12 @@
 #include "text_renderer.h"
 #include "debug_logger.h"
+#include "font_selection.h"
 #include <cstdio>
 #include <cstring>
 
 TextRenderer::TextRenderer()
-    : renderer(nullptr), fontScale(1.0f), currentMode(FontMode::SMART) {}
+    : renderer(nullptr), fontScale(1.0f), loadAttempted(false),
+      currentMode(FontMode::SMART) {}
 
 TextRenderer::~TextRenderer() { Shutdown(); }
 
@@ -17,28 +19,52 @@ bool TextRenderer::Initialize(SDL_Renderer *sdlRenderer) {
   return true;
 }
 
-// Helper to check for CJK/Wide characters
-static bool HasWideChars(const char *text) {
-  if (!text)
+// HasWideChars lives in font_selection.h so the host tests can pin it.
+
+static bool FileExists(const std::string &path) {
+  FILE *f = fopen(path.c_str(), "rb");
+  if (!f)
     return false;
-  // Simple check: if any byte is > 127, it's non-ASCII.
-  // Generally, CJK are 3-byte UTF-8 sequences starting with 0xE...
-  // Cyrillic is 2-byte starting with 0xD...
-  // Inter covers standard Latin + Cyrillic. Droid covers CJK.
-  // We want to fallback MAINLY for CJK.
-  // Unicode blocks:
-  // CJK Unified Ideographs: 4E00-9FFF (E4 B8 80 - E9 BF BF)
-  // Kana/Hangul etc also high up.
-  // Quick heuristic: If we find a 3-byte sequence (0xE0-0xEF), assume CJK
-  // and use fallback.
-  size_t len = strlen(text);
-  for (size_t i = 0; i < len; i++) {
-    unsigned char c = (unsigned char)text[i];
-    if (c >= 0xE0 && c <= 0xEF) {
-      return true;
-    }
-  }
-  return false;
+  fclose(f);
+  return true;
+}
+
+// Font files live next to the executable (fonts/ in the release
+// layout), but a bare relative path only works when the loader's
+// working directory happens to be the app directory. The pure
+// policy in font_selection.h prefers the relative path when it
+// exists and only then consults the base path; the base path itself
+// never changes during a run, so it is resolved once per process.
+// Set from main() via SetExecutableDir() before the first LoadFont.
+static std::string g_executableDir;
+
+static const std::string &BasePathString() {
+  // Magic static: resolved once, thread-safe by construction. The
+  // executable dir wins over SDL_GetBasePath() because the PSP SDL
+  // base path is cwd-based, while the executable dir is where the
+  // release layout actually puts fonts/.
+  static const std::string base = [] {
+    if (!g_executableDir.empty())
+      return g_executableDir;
+    char *path = SDL_GetBasePath();
+    if (!path)
+      return std::string();
+    std::string resolvedPath = path;
+    SDL_free(path);
+    return resolvedPath;
+  }();
+  return base;
+}
+
+static std::string ResolveFontFile(const char *filename) {
+  return ResolveFontPath(BasePathString(), filename, &FileExists);
+}
+
+// The other candidate for a fonts/ file (base-path form of the
+// relative path), used as a second attempt when the first resolved
+// path exists but cannot be opened as a font.
+static std::string BaseCandidate(const std::string &relative) {
+  return JoinBasePath(BasePathString(), relative);
 }
 
 void TextRenderer::Shutdown() {
@@ -59,6 +85,15 @@ void TextRenderer::CloseFonts() {
   }
   fonts.clear();
   fallbackFonts.clear();
+  // A later LoadFont must re-attempt even at the same scale.
+  // (LoadFont calls CloseFonts() first, then sets loadAttempted
+  // again after the loads, so this does not defeat the latch.)
+  loadAttempted = false;
+}
+
+void TextRenderer::SetExecutableDir(const char *dir) {
+  if (dir)
+    g_executableDir = dir;
 }
 
 void TextRenderer::CleanupCache() {
@@ -86,30 +121,60 @@ void TextRenderer::SetFontMode(FontMode mode) {
   }
 }
 
+bool TextRenderer::IsValid() const {
+  return AnyFontLoaded<TTF_Font *>(fonts, fallbackFonts);
+}
+
+TTF_Font *TextRenderer::SelectFont(TextStyle style, const char *text) const {
+  // Wide-char detection only matters in SMART mode; the reader locks
+  // INTER_ONLY/FALLBACK_ONLY per book, so skip the scan there.
+  bool wide = (currentMode == FontMode::SMART && text)
+                  ? HasWideChars(text)
+                  : false;
+  return PickFontFromMaps<TTF_Font *>(fonts, fallbackFonts, style,
+                                     currentMode, wide);
+}
+
 bool TextRenderer::LoadFont(float scale) {
-  if (fontScale == scale && IsValid())
-    return true;
+  if (loadAttempted && fontScale == scale)
+    return IsValid();
 
   CloseFonts();
   ClearCache();
   ClearMetricsCache();
 
   fontScale = scale;
-  const char *primaryPath = "fonts/Inter-Regular.ttf";
-  const char *fallbackPath = "fonts/DroidSansFallback.ttf";
+  const std::string primaryPath = ResolveFontFile("Inter-Regular.ttf");
+  const std::string fallbackPath =
+      ResolveFontFile("DroidSansFallback.ttf");
+  const std::string primaryAlt = BaseCandidate("fonts/Inter-Regular.ttf");
+  const std::string fallbackAlt =
+      BaseCandidate("fonts/DroidSansFallback.ttf");
+  DebugLogger::Log("Loading primary font from %s", primaryPath.c_str());
+  DebugLogger::Log("Loading fallback font from %s", fallbackPath.c_str());
 
   auto loadOne = [&](TextStyle style, int baseSize) {
     int size = (int)(baseSize * fontScale);
     if (size < 8)
       size = 8;
 
-    fonts[style] = TTF_OpenFont(primaryPath, size);
+    fonts[style] = TTF_OpenFont(primaryPath.c_str(), size);
+    if (!fonts[style] && primaryAlt != primaryPath)
+      fonts[style] = TTF_OpenFont(primaryAlt.c_str(), size);
     if (!fonts[style]) {
-      DebugLogger::Log("Failed loading primary font %d: %s", (int)style,
-                       TTF_GetError());
+      DebugLogger::Log("Failed loading primary font %d (%s; %s): %s",
+                       (int)style, primaryPath.c_str(),
+                       primaryAlt.c_str(), TTF_GetError());
     }
 
-    fallbackFonts[style] = TTF_OpenFont(fallbackPath, size);
+    fallbackFonts[style] = TTF_OpenFont(fallbackPath.c_str(), size);
+    if (!fallbackFonts[style] && fallbackAlt != fallbackPath)
+      fallbackFonts[style] = TTF_OpenFont(fallbackAlt.c_str(), size);
+    if (!fallbackFonts[style]) {
+      DebugLogger::Log("Failed loading fallback font %d (%s; %s): %s",
+                       (int)style, fallbackPath.c_str(),
+                       fallbackAlt.c_str(), TTF_GetError());
+    }
   };
 
   loadOne(TextStyle::NORMAL, 18);
@@ -119,7 +184,13 @@ bool TextRenderer::LoadFont(float scale) {
   loadOne(TextStyle::TITLE, 34);
   loadOne(TextStyle::SMALL, 14);
 
-  return !fonts.empty();
+  loadAttempted = true;
+  // Partial loads still return true: SelectFont falls back per style.
+  // A total failure is terminal for this scale (loadAttempted), so a
+  // broken install does not redo up to 24 failed opens (6 styles x
+  // 2 families x 2 candidate paths) on every book open; changing
+  // the font scale re-attempts.
+  return IsValid();
 }
 
 uint64_t TextRenderer::GetCacheKey(const char *text, TextStyle style) {
@@ -147,17 +218,7 @@ void TextRenderer::RenderTextWithKey(const char *text, uint64_t key, int x,
   if (!renderer || !text || text[0] == '\0')
     return;
 
-  TTF_Font *font = nullptr;
-  if (currentMode == FontMode::INTER_ONLY) {
-    font = fonts[style];
-  } else if (currentMode == FontMode::FALLBACK_ONLY) {
-    font = fallbackFonts[style] ? fallbackFonts[style] : fonts[style];
-  } else {
-    font = fonts[style];
-    if (HasWideChars(text) && fallbackFonts[style]) {
-      font = fallbackFonts[style];
-    }
-  }
+  TTF_Font *font = SelectFont(style, text);
 
   if (!font)
     return;
@@ -256,17 +317,7 @@ int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
     return it->second.width;
   }
 
-  TTF_Font *font = nullptr;
-  if (currentMode == FontMode::INTER_ONLY) {
-    font = fonts[style];
-  } else if (currentMode == FontMode::FALLBACK_ONLY) {
-    font = fallbackFonts[style] ? fallbackFonts[style] : fonts[style];
-  } else {
-    font = fonts[style];
-    if (HasWideChars(text) && fallbackFonts[style]) {
-      font = fallbackFonts[style];
-    }
-  }
+  TTF_Font *font = SelectFont(style, text);
 
   if (!font)
     return 0;
@@ -289,10 +340,21 @@ int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
 }
 
 int TextRenderer::GetLineHeight(TextStyle style) {
-  TTF_Font *font = fonts[style];
-  if (!font)
-    return 0;
-  return TTF_FontHeight(font);
+  // Same fallback chain as render/measure, so a style whose primary
+  // font failed to load uses another loaded face instead of zero.
+  TTF_Font *font = SelectFont(style, nullptr);
+  if (font)
+    return TTF_FontHeight(font);
+  // Nothing loaded at all: return a nominal height so layout stays
+  // well-defined (text renders nothing, paging must not divide by
+  // zero). processLayout also guards stepY as a second line.
+  float scale = fontScale;
+  if (scale < 0.25f)
+    scale = 0.25f;
+  if (scale > 8.0f)
+    scale = 8.0f;
+  int nominal = (int)(18 * scale);
+  return nominal < 8 ? 8 : nominal;
 }
 void TextRenderer::SetTheme(Theme theme) {
   switch (theme) {
