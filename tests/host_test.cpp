@@ -16,10 +16,12 @@
 //   6. the layout-side blank-line rules (shared blank_line_layout.h)
 //   7. diagnostics logs for malformed markup
 //   8. memory-safety edges (also covered by the --fuzz pass)
+//   9. font selection fallback (shared font_selection.h, issue #7)
 
 #include "html_text_extractor.h"
 #include "debug_logger.h"
 #include "blank_line_layout.h"
+#include "font_selection.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -294,6 +296,39 @@ static void layoutTests() {
   }
 }
 
+// Issue #7: on device some styles' primary font failed to load while
+// the others succeeded. PickFont must fall back per style instead of
+// rendering nothing. Sentinels: 0 = not loaded.
+static void fontSelectionTests() {
+  printf("--- font selection fallback (shared font_selection.h) ---\n");
+  const int P = 11, F = 22, PN = 33, FN = 44, NONE = 0;
+
+  check("SMART ascii uses primary",
+        PickFont(P, F, PN, FN, FontMode::SMART, false) == P);
+  check("SMART wide text uses fallback",
+        PickFont(P, F, PN, FN, FontMode::SMART, true) == F);
+  check("SMART wide text without fallback uses primary",
+        PickFont(P, NONE, PN, FN, FontMode::SMART, true) == P);
+  check("SMART without primary uses fallback",
+        PickFont(NONE, F, PN, FN, FontMode::SMART, false) == F);
+  check("INTER_ONLY uses primary",
+        PickFont(P, F, PN, FN, FontMode::INTER_ONLY, false) == P);
+  check("INTER_ONLY without primary uses fallback (issue #7)",
+        PickFont(NONE, F, PN, FN, FontMode::INTER_ONLY, false) == F);
+  check("INTER_ONLY without style fonts borrows primary NORMAL",
+        PickFont(NONE, NONE, PN, FN, FontMode::INTER_ONLY, false) == PN);
+  check("INTER_ONLY without any primary borrows fallback NORMAL",
+        PickFont(NONE, NONE, NONE, FN, FontMode::INTER_ONLY, false) == FN);
+  check("FALLBACK_ONLY uses fallback",
+        PickFont(P, F, PN, FN, FontMode::FALLBACK_ONLY, false) == F);
+  check("FALLBACK_ONLY without fallback uses primary",
+        PickFont(P, NONE, PN, FN, FontMode::FALLBACK_ONLY, false) == P);
+  check("FALLBACK_ONLY without style fonts borrows fallback NORMAL",
+        PickFont(NONE, NONE, PN, FN, FontMode::FALLBACK_ONLY, false) == FN);
+  check("nothing loaded returns no font",
+        PickFont(NONE, NONE, NONE, NONE, FontMode::SMART, false) == NONE);
+}
+
 int main(int argc, char **argv) {
   DebugLogger::Init();
 
@@ -391,6 +426,9 @@ int main(int argc, char **argv) {
 
   // --- 6. Layout-side blank-line rules (the shared logic) ---
   layoutTests();
+
+  // --- 9. Font selection fallback (issue #7) ---
+  fontSelectionTests();
 
   // --- 7. Diagnostics logs for malformed markup ---
   expectLogFires("quote spanning '>' logs the pattern",

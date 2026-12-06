@@ -57,7 +57,10 @@ public:
 
   void ClearCache();
   void ClearMetricsCache();
-  bool IsValid() const { return !fonts.empty(); }
+  // True only if at least one font actually loaded. The maps hold an
+  // entry per style even when TTF_OpenFont failed (nullptr value), so
+  // map emptiness must not be used as the validity check.
+  bool IsValid() const;
 
   void SetTheme(Theme theme);
   const ThemeColors &GetThemeColors() const { return themeColors; }
@@ -88,6 +91,10 @@ private:
 
   void CleanupCache();
   void CloseFonts();
+  // Font for `style`/`text` under the current mode, with fallback to
+  // the other family and finally to NORMAL when a style failed to
+  // load. `text` may be nullptr (line-height queries).
+  TTF_Font *SelectFont(TextStyle style, const char *text) const;
   // Use a combined hash of string + style for faster lookups
   // uint64_t GetCacheKey(const char *text, TextStyle style); // Moved to public
 

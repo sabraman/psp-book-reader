@@ -33,10 +33,11 @@ HOSTCXX ?= c++
 host-test: tests/host_test.cpp tests/stubs/text_renderer.h \
            tests/stubs/debug_logger.h tests/stubs/html_text_extractor.h \
            src/core/blank_line_layout.h \
+           src/renderer/font_selection.h \
            src/parser/html_text_extractor.cpp
 	cmp -s tests/stubs/html_text_extractor.h include/html_text_extractor.h || { echo 'tests/stubs/html_text_extractor.h is out of sync with include/html_text_extractor.h - refresh it with: cp include/html_text_extractor.h tests/stubs/'; exit 1; }
 	$(HOSTCXX) -std=c++11 -Wall -Wextra -gline-tables-only \
 	  -fsanitize=address,undefined \
-	  -Itests/stubs -Isrc/core -Iinclude tests/host_test.cpp \
+	  -Itests/stubs -Isrc/core -Isrc/renderer -Iinclude tests/host_test.cpp \
 	  src/parser/html_text_extractor.cpp -o host-test
 	./host-test --fuzz 20000; rc=$$?; rm -f host-test; rm -rf host-test.dSYM; exit $$rc
