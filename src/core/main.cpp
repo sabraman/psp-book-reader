@@ -23,6 +23,7 @@ static PowerMode currentPowerMode = POWER_MODE_BALANCED;
 #include <psppower.h>
 #include <psprtc.h>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 // PSP Screen Dimensions
@@ -215,6 +216,8 @@ bool processLayout(EpubReader &reader, TextRenderer &renderer,
   }
 
   int stepY = (int)(baseHeight * spacingMult);
+  if (stepY < 1)
+    stepY = 1; // no-font installs must degrade, not divide by zero
   linesPerPage = availableHeight / stepY;
   if (linesPerPage < 1)
     linesPerPage = 1;
@@ -373,6 +376,19 @@ int main(int argc, char *argv[]) {
   printf("PSP-BookReader: main() starting...\n");
   DebugLogger::Init();
   DebugLogger::Log("App starting...");
+  // Anchor relative asset paths (fonts/, books/, settings) at the
+  // EBOOT's own directory. PSP loaders do not guarantee that cwd is
+  // the app directory, and the PSP SDL_GetBasePath() is cwd-based,
+  // so without this every asset lookup depends on the loader.
+  if (argc > 0 && argv && argv[0]) {
+    std::string exePath(argv[0]);
+    std::string::size_type slash = exePath.rfind('/');
+    if (slash != std::string::npos && slash > 0) {
+      std::string exeDir = exePath.substr(0, slash);
+      if (chdir(exeDir.c_str()) == 0)
+        DebugLogger::Log("Working directory: %s", exeDir.c_str());
+    }
+  }
   SettingsManager::Get().Load();
   DebugLogger::Log("Settings Loaded");
 

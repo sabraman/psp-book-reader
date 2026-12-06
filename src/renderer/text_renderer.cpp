@@ -53,6 +53,20 @@ static std::string ResolveFontFile(const char *filename) {
   return ResolveFontPath(BasePathString(), filename, &FileExists);
 }
 
+// The other candidate for a fonts/ file (base-path form of the
+// relative path), used as a second attempt when the first resolved
+// path exists but cannot be opened as a font.
+static std::string BaseCandidate(const std::string &relative) {
+  const std::string &base = BasePathString();
+  if (base.empty())
+    return relative;
+  std::string candidate = base;
+  char last = candidate[candidate.size() - 1];
+  if (last != '/' && last != '\\')
+    candidate += '/';
+  return candidate + relative;
+}
+
 void TextRenderer::Shutdown() {
   CleanupCache();
   ClearMetricsCache();
@@ -125,6 +139,9 @@ bool TextRenderer::LoadFont(float scale) {
   const std::string primaryPath = ResolveFontFile("Inter-Regular.ttf");
   const std::string fallbackPath =
       ResolveFontFile("DroidSansFallback.ttf");
+  const std::string primaryAlt = BaseCandidate("fonts/Inter-Regular.ttf");
+  const std::string fallbackAlt =
+      BaseCandidate("fonts/DroidSansFallback.ttf");
   DebugLogger::Log("Loading primary font from %s", primaryPath.c_str());
   DebugLogger::Log("Loading fallback font from %s", fallbackPath.c_str());
 
@@ -134,12 +151,16 @@ bool TextRenderer::LoadFont(float scale) {
       size = 8;
 
     fonts[style] = TTF_OpenFont(primaryPath.c_str(), size);
+    if (!fonts[style] && primaryAlt != primaryPath)
+      fonts[style] = TTF_OpenFont(primaryAlt.c_str(), size);
     if (!fonts[style]) {
       DebugLogger::Log("Failed loading primary font %d: %s", (int)style,
                        TTF_GetError());
     }
 
     fallbackFonts[style] = TTF_OpenFont(fallbackPath.c_str(), size);
+    if (!fallbackFonts[style] && fallbackAlt != fallbackPath)
+      fallbackFonts[style] = TTF_OpenFont(fallbackAlt.c_str(), size);
     if (!fallbackFonts[style]) {
       DebugLogger::Log("Failed loading fallback font %d: %s", (int)style,
                        TTF_GetError());
@@ -308,12 +329,16 @@ int TextRenderer::MeasureTextWidthWithKey(const char *text, uint64_t key,
 }
 
 int TextRenderer::GetLineHeight(TextStyle style) {
-  // Same fallback chain as render/measure: a style whose primary font
-  // failed to load must not collapse layout to a zero line height.
+  // Same fallback chain as render/measure, so a style whose primary
+  // font failed to load uses another loaded face instead of zero.
   TTF_Font *font = SelectFont(style, nullptr);
-  if (!font)
-    return 0;
-  return TTF_FontHeight(font);
+  if (font)
+    return TTF_FontHeight(font);
+  // Nothing loaded at all: return a nominal height so layout stays
+  // well-defined (text renders nothing, paging must not divide by
+  // zero). processLayout also guards stepY as a second line.
+  int nominal = (int)(18 * fontScale);
+  return nominal < 8 ? 8 : nominal;
 }
 void TextRenderer::SetTheme(Theme theme) {
   switch (theme) {
