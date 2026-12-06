@@ -133,7 +133,8 @@ void resetLayout(int chapterIndex, EpubReader &reader,
   memset(wordLens, 0, sizeof(wordLens));
 
   extractor.ExtractWords((char *)raw_data, words, wordStyles, wordLens,
-                         MAX_WORDS, wordBuffer, WORD_BUFFER_SIZE);
+                         nullptr, MAX_WORDS, wordBuffer,
+                         WORD_BUFFER_SIZE);
   free(raw_data);
 
   for (int i = 0; i < MAX_WORDS; i++) {
