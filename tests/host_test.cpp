@@ -727,6 +727,16 @@ static void flagTests() {
               "<span style=\"color:red;margin:0\">un</span>", "un:-");
   expectFlags("unquoted style value",
               "<span style=font-weight:bold>uq</span>", "uq:B");
+  expectFlags("newline after semicolon before property",
+              "<span style=\"color:red;\nfont-weight:bold\">nl1</span>",
+              "nl1:B");
+  expectFlags("newline after colon before value",
+              "<span style=\"font-weight:\nbold\">nl2</span>", "nl2:B");
+  expectFlags("newline after keyword and CRLF before property",
+              "<span style=\"font-weight:bold\n\">nl3</span> "
+              "<span style=\"color:red;\r\nfont-style:italic\">nl4"
+              "</span>",
+              "nl3:B|nl4:I");
   expectFlags("keyword prefix without delimiter is not bold",
               "<span style=\"font-weight:boldish\">bi</span>", "bi:-");
   expectFlags("italicx is not italic",

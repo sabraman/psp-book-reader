@@ -62,7 +62,7 @@ namespace {
       p = BoundedFindCI(p, vEnd, name);
       if (!p)
         return nullptr;
-      if (p == v || p[-1] == ';' || p[-1] == ' ' || p[-1] == '\t')
+      if (p == v || p[-1] == ';' || isspace((unsigned char)p[-1]))
         return p;
       p++;
     }
@@ -77,8 +77,8 @@ namespace {
     if (val + (long)n > vEnd || strncasecmp(val, kw, n) != 0)
       return false;
     const char *after = val + n;
-    return after >= vEnd || *after == ';' || *after == ' ' ||
-           *after == '\t' || *after == '!';
+    return after >= vEnd || *after == ';' || *after == '!' ||
+           isspace((unsigned char)*after);
   }
 
   // Tri-state emphasis bits returned by StyleAttrFlags: an
@@ -157,7 +157,8 @@ namespace {
     const char *w = FindProperty(v, vEnd, "font-weight");
     if (w) {
       const char *val = w + 11;
-      while (val < vEnd && (*val == ' ' || *val == '\t' || *val == ':'))
+      while (val < vEnd &&
+             (isspace((unsigned char)*val) || *val == ':'))
         val++;
       if (KeywordAhead(val, vEnd, "bold") ||
           KeywordAhead(val, vEnd, "bolder")) {
@@ -174,8 +175,8 @@ namespace {
           digitsEnd++;
         }
         bool delimited = digitsEnd >= vEnd || *digitsEnd == ';' ||
-                         *digitsEnd == ' ' || *digitsEnd == '\t' ||
-                         *digitsEnd == '!';
+                         *digitsEnd == '!' ||
+                         isspace((unsigned char)*digitsEnd);
         if (delimited) {
           flags |= weight >= 600 ? SF_BOLD_SET : SF_BOLD_CLEARED;
         }
@@ -184,7 +185,8 @@ namespace {
     const char *st = FindProperty(v, vEnd, "font-style");
     if (st) {
       const char *val = st + 10;
-      while (val < vEnd && (*val == ' ' || *val == '\t' || *val == ':'))
+      while (val < vEnd &&
+             (isspace((unsigned char)*val) || *val == ':'))
         val++;
       if (KeywordAhead(val, vEnd, "italic") ||
           KeywordAhead(val, vEnd, "oblique")) {
