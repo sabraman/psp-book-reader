@@ -5,7 +5,8 @@
 #include <cstring>
 
 TextRenderer::TextRenderer()
-    : renderer(nullptr), fontScale(1.0f), currentMode(FontMode::SMART) {}
+    : renderer(nullptr), fontScale(1.0f), loadAttempted(false),
+      currentMode(FontMode::SMART) {}
 
 TextRenderer::~TextRenderer() { Shutdown(); }
 
@@ -18,38 +19,7 @@ bool TextRenderer::Initialize(SDL_Renderer *sdlRenderer) {
   return true;
 }
 
-// Helper to check for CJK/Wide characters
-static bool HasWideChars(const char *text) {
-  if (!text)
-    return false;
-  // Simple check: if any byte is > 127, it's non-ASCII.
-  // Generally, CJK are 3-byte UTF-8 sequences starting with 0xE...
-  // Cyrillic is 2-byte starting with 0xD...
-  // Inter covers standard Latin + Cyrillic. Droid covers CJK.
-  // We want to fallback MAINLY for CJK.
-  // Unicode blocks:
-  // CJK Unified Ideographs: 4E00-9FFF (E4 B8 80 - E9 BF BF)
-  // Kana/Hangul etc also high up.
-  // Quick heuristic: If we find a 3-byte sequence (0xE0-0xEF), assume CJK
-  // and use fallback.
-  size_t len = strlen(text);
-  for (size_t i = 0; i < len; i++) {
-    unsigned char c = (unsigned char)text[i];
-    if (c >= 0xE0 && c <= 0xEF) {
-      return true;
-    }
-  }
-  return false;
-}
-
-// Lookup without operator[]: probing a style that failed to load must
-// not insert a nullptr entry (that is what made IsValid() lie).
-static TTF_Font *FindFont(const std::unordered_map<TextStyle, TTF_Font *> &map,
-                          TextStyle style) {
-  std::unordered_map<TextStyle, TTF_Font *>::const_iterator it =
-      map.find(style);
-  return it == map.end() ? nullptr : it->second;
-}
+// HasWideChars lives in font_selection.h so the host tests can pin it.
 
 static bool FileExists(const std::string &path) {
   FILE *f = fopen(path.c_str(), "rb");
@@ -61,23 +31,26 @@ static bool FileExists(const std::string &path) {
 
 // Font files live next to the executable (fonts/ in the release
 // layout), but a bare relative path only works when the loader's
-// working directory happens to be the app directory. Prefer the
-// SDL base path when the file is actually there, and keep the plain
-// relative path as fallback so existing installs do not change.
-static std::string ResolveFontPath(const char *filename) {
-  std::string relative = std::string("fonts/") + filename;
-  char *base = SDL_GetBasePath();
-  if (!base || !*base) {
-    SDL_free(base);
-    return relative;
+// working directory happens to be the app directory. The pure
+// policy in font_selection.h prefers the relative path when it
+// exists and only then consults the base path; the base path itself
+// never changes during a run, so it is resolved once per process.
+static const std::string &BasePathString() {
+  static std::string base;
+  static bool resolved = false;
+  if (!resolved) {
+    resolved = true;
+    char *path = SDL_GetBasePath();
+    if (path) {
+      base = path;
+      SDL_free(path);
+    }
   }
-  std::string candidate = base;
-  SDL_free(base);
-  char last = candidate[candidate.size() - 1];
-  if (last != '/' && last != '\\')
-    candidate += '/';
-  candidate += relative;
-  return FileExists(candidate) ? candidate : relative;
+  return base;
+}
+
+static std::string ResolveFontFile(const char *filename) {
+  return ResolveFontPath(BasePathString(), filename, &FileExists);
 }
 
 void TextRenderer::Shutdown() {
@@ -126,40 +99,34 @@ void TextRenderer::SetFontMode(FontMode mode) {
 }
 
 bool TextRenderer::IsValid() const {
-  for (std::unordered_map<TextStyle, TTF_Font *>::const_iterator it =
-           fonts.begin();
-       it != fonts.end(); ++it) {
-    if (it->second)
-      return true;
-  }
-  for (std::unordered_map<TextStyle, TTF_Font *>::const_iterator it =
-           fallbackFonts.begin();
-       it != fallbackFonts.end(); ++it) {
-    if (it->second)
-      return true;
-  }
-  return false;
+  return AnyLoaded<TTF_Font *>(fonts) ||
+         AnyLoaded<TTF_Font *>(fallbackFonts);
 }
 
 TTF_Font *TextRenderer::SelectFont(TextStyle style, const char *text) const {
-  return PickFont(FindFont(fonts, style), FindFont(fallbackFonts, style),
-                  FindFont(fonts, TextStyle::NORMAL),
-                  FindFont(fallbackFonts, TextStyle::NORMAL), currentMode,
-                  text ? HasWideChars(text) : false);
+  // Wide-char detection only matters in SMART mode; the reader locks
+  // INTER_ONLY/FALLBACK_ONLY per book, so skip the scan there.
+  bool wide = (currentMode == FontMode::SMART && text)
+                  ? HasWideChars(text)
+                  : false;
+  return PickFontFromMaps<TTF_Font *>(fonts, fallbackFonts, style,
+                                     currentMode, wide);
 }
 
 bool TextRenderer::LoadFont(float scale) {
-  if (fontScale == scale && IsValid())
-    return true;
+  if (loadAttempted && fontScale == scale)
+    return IsValid();
 
   CloseFonts();
   ClearCache();
   ClearMetricsCache();
 
   fontScale = scale;
-  const std::string primaryPath = ResolveFontPath("Inter-Regular.ttf");
+  const std::string primaryPath = ResolveFontFile("Inter-Regular.ttf");
   const std::string fallbackPath =
-      ResolveFontPath("DroidSansFallback.ttf");
+      ResolveFontFile("DroidSansFallback.ttf");
+  DebugLogger::Log("Loading primary font from %s", primaryPath.c_str());
+  DebugLogger::Log("Loading fallback font from %s", fallbackPath.c_str());
 
   auto loadOne = [&](TextStyle style, int baseSize) {
     int size = (int)(baseSize * fontScale);
@@ -186,8 +153,11 @@ bool TextRenderer::LoadFont(float scale) {
   loadOne(TextStyle::TITLE, 34);
   loadOne(TextStyle::SMALL, 14);
 
-  // Partial loads still return true: SelectFont falls back per style,
-  // and a full retry is only forced when nothing loaded at all.
+  loadAttempted = true;
+  // Partial loads still return true: SelectFont falls back per style.
+  // A total failure is terminal for this scale (loadAttempted), so a
+  // broken install does not redo twelve failed opens on every book
+  // open; changing the font scale re-attempts.
   return IsValid();
 }
 

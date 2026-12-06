@@ -7,7 +7,7 @@
 // TextRenderer owns the font maps; this decides which entry wins.
 //
 // FontT is TTF_Font* in production and an int sentinel in the host
-// tests (0 = not loaded).
+// tests (FontT() = not loaded).
 //
 // A missing primary font for one style (issue #7: TITLE/SMALL failed
 // to load on device while the others succeeded) must not make text
@@ -16,6 +16,42 @@
 // headings/footer still render, just at body size.
 
 #include "text_renderer.h"
+
+#include <string>
+
+// True if any entry in a style->font map actually loaded. A map can
+// hold nullptr values for styles whose TTF_OpenFont failed, so
+// emptiness is not a validity check.
+template <typename FontT, typename MapT>
+bool AnyLoaded(const MapT &map) {
+  for (typename MapT::const_iterator it = map.begin(); it != map.end();
+       ++it) {
+    if (it->second)
+      return true;
+  }
+  return false;
+}
+
+// Map lookup that never inserts: probing a style that failed to load
+// must not create a nullptr entry (operator[] would).
+template <typename FontT, typename MapT>
+FontT FindFont(const MapT &map, TextStyle style) {
+  typename MapT::const_iterator it = map.find(style);
+  return it == map.end() ? FontT() : it->second;
+}
+
+// Wide-char heuristic for SMART mode: a UTF-8 lead byte 0xE0-0xEF
+// (CJK/kana/hangul) means the fallback font; Cyrillic lead bytes
+// (0xD0/0xD1) stay with Inter, which covers them.
+inline bool HasWideChars(const char *text) {
+  if (!text)
+    return false;
+  for (const unsigned char *u = (const unsigned char *)text; *u; ++u) {
+    if (*u >= 0xE0 && *u <= 0xEF)
+      return true;
+  }
+  return false;
+}
 
 template <typename FontT>
 FontT PickFont(FontT primary, FontT fallback, FontT primaryNormal,
@@ -33,8 +69,53 @@ FontT PickFont(FontT primary, FontT fallback, FontT primaryNormal,
   if (picked)
     return picked;
   // Both families missing for this style: borrow NORMAL, keeping the
-  // mode's preferred family first.
-  if (mode == FontMode::FALLBACK_ONLY)
+  // mode's preferred family first; wide text in SMART mode prefers
+  // the fallback family, which is the one likely to have the glyphs.
+  if (mode == FontMode::FALLBACK_ONLY ||
+      (mode == FontMode::SMART && wideText))
     return fallbackNormal ? fallbackNormal : primaryNormal;
   return primaryNormal ? primaryNormal : fallbackNormal;
+}
+
+// PickFont over the renderer's style->font maps. The NORMAL lookups
+// are lazy: they only happen when the requested style has no font in
+// either family, so the common path costs two map finds.
+template <typename FontT, typename MapT>
+FontT PickFontFromMaps(const MapT &primaries, const MapT &fallbacks,
+                       TextStyle style, FontMode mode, bool wideText) {
+  FontT primary = FindFont<FontT>(primaries, style);
+  FontT fallback = FindFont<FontT>(fallbacks, style);
+  FontT picked = PickFont(primary, fallback, primary, fallback, mode,
+                          wideText);
+  if (picked)
+    return picked;
+  FontT primaryNormal = FindFont<FontT>(primaries, TextStyle::NORMAL);
+  FontT fallbackNormal = FindFont<FontT>(fallbacks, TextStyle::NORMAL);
+  return PickFont(primaryNormal, fallbackNormal, primaryNormal,
+                  fallbackNormal, mode, wideText);
+}
+
+// Resolve a file in the fonts/ directory next to the executable. The
+// historical cwd-relative path wins when it exists, preserving
+// behavior for installs that already work; the SDL base path is only
+// consulted when fonts/ is not under the working directory (loaders
+// that launch the app from elsewhere). `exists` is injected so the
+// host tests can pin the policy without a filesystem. Overlong base
+// paths are rejected rather than copied unboundedly on the PSP heap.
+inline std::string ResolveFontPath(
+    const std::string &basePath, const char *filename,
+    bool (*exists)(const std::string &)) {
+  std::string relative = std::string("fonts/") + filename;
+  if (exists(relative))
+    return relative;
+  if (!basePath.empty() && basePath.size() <= 240) {
+    std::string candidate = basePath;
+    char last = candidate[candidate.size() - 1];
+    if (last != '/' && last != '\\')
+      candidate += '/';
+    candidate += relative;
+    if (exists(candidate))
+      return candidate;
+  }
+  return relative;
 }

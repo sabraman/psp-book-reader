@@ -71,6 +71,10 @@ private:
   std::unordered_map<TextStyle, TTF_Font *> fonts;
   std::unordered_map<TextStyle, TTF_Font *> fallbackFonts;
   float fontScale;
+  // A load has been attempted at fontScale, even if it failed. Kept
+  // separate from IsValid() so a completely broken fonts/ install
+  // retries once per scale change, not on every book open.
+  bool loadAttempted;
   FontMode currentMode;
 
   struct CachedTexture {

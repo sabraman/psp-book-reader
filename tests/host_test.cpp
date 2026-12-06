@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // --- DebugLogger stub implementation (see tests/stubs/debug_logger.h) ---
@@ -296,6 +297,13 @@ static void layoutTests() {
   }
 }
 
+// Injected existence predicate for ResolveFontPath tests: only the
+// exact current existingPath "exists".
+static std::string existingPath;
+static bool TestExists(const std::string &path) {
+  return path == existingPath;
+}
+
 // Issue #7: on device some styles' primary font failed to load while
 // the others succeeded. PickFont must fall back per style instead of
 // rendering nothing. Sentinels: 0 = not loaded.
@@ -327,6 +335,110 @@ static void fontSelectionTests() {
         PickFont(NONE, NONE, PN, FN, FontMode::FALLBACK_ONLY, false) == FN);
   check("nothing loaded returns no font",
         PickFont(NONE, NONE, NONE, NONE, FontMode::SMART, false) == NONE);
+  // Borrow-NORMAL branch in the default SMART mode, plus wide-text
+  // preference: wide text borrows the fallback family first, since
+  // that is the family likely to have the glyphs.
+  check("SMART without style fonts borrows primary NORMAL",
+        PickFont(NONE, NONE, PN, FN, FontMode::SMART, false) == PN);
+  check("SMART without style fonts borrows fallback NORMAL if no primary",
+        PickFont(NONE, NONE, NONE, FN, FontMode::SMART, false) == FN);
+  check("SMART wide without style fonts borrows fallback NORMAL first",
+        PickFont(NONE, NONE, PN, FN, FontMode::SMART, true) == FN);
+  check("SMART wide without style fonts borrows primary NORMAL if no fallback",
+        PickFont(NONE, NONE, PN, NONE, FontMode::SMART, true) == PN);
+  check("FALLBACK_ONLY without style fonts borrows primary NORMAL if no fallback",
+        PickFont(NONE, NONE, PN, NONE, FontMode::FALLBACK_ONLY, false) ==
+            PN);
+  // Language-locked modes are not overridden by wide text.
+  check("INTER_ONLY ignores wide text",
+        PickFont(P, F, PN, FN, FontMode::INTER_ONLY, true) == P);
+  check("FALLBACK_ONLY ignores wide text",
+        PickFont(P, F, PN, FN, FontMode::FALLBACK_ONLY, true) == F);
+
+  // AnyLoaded: a map full of failed (zero) entries is not "valid" —
+  // this is the exact lie !fonts.empty() told in issue #7.
+  {
+    std::unordered_map<TextStyle, int> empty;
+    std::unordered_map<TextStyle, int> allZero;
+    allZero[TextStyle::NORMAL] = 0;
+    allZero[TextStyle::SMALL] = 0;
+    std::unordered_map<TextStyle, int> oneLoaded;
+    oneLoaded[TextStyle::SMALL] = FN;
+    check("AnyLoaded empty map is false", !AnyLoaded<int>(empty));
+    check("AnyLoaded all-zero map is false", !AnyLoaded<int>(allZero));
+    check("AnyLoaded one loaded entry is true", AnyLoaded<int>(oneLoaded));
+  }
+
+  // FindFont/PickFontFromMaps glue: absent keys and zero values both
+  // count as missing, probing must not insert entries, and the
+  // style == NORMAL aliasing case behaves.
+  {
+    std::unordered_map<TextStyle, int> primaries, fallbacks;
+    primaries[TextStyle::NORMAL] = PN;
+    fallbacks[TextStyle::TITLE] = F;
+    size_t before = primaries.size();
+    check("FindFont absent key returns none and does not insert",
+          FindFont<int>(primaries, TextStyle::H1) == NONE &&
+              primaries.size() == before);
+    primaries[TextStyle::SMALL] = 0;
+    fallbacks[TextStyle::SMALL] = FN;
+    check("zero-valued primary counts as missing, fallback wins",
+          PickFontFromMaps<int>(primaries, fallbacks, TextStyle::SMALL,
+                                FontMode::INTER_ONLY, false) == FN);
+    primaries[TextStyle::NORMAL] = 0;
+    check("NORMAL with both families missing returns none",
+          PickFontFromMaps<int>(primaries, fallbacks, TextStyle::NORMAL,
+                                FontMode::SMART, false) == NONE);
+    primaries[TextStyle::NORMAL] = PN;
+    check("style with both families missing borrows primary NORMAL",
+          PickFontFromMaps<int>(primaries, fallbacks, TextStyle::H2,
+                                FontMode::SMART, false) == PN);
+  }
+
+  // HasWideChars: Cyrillic must stay with Inter (0xD0/0xD1 lead
+  // bytes); only 0xE0-0xEF lead bytes trigger the fallback font.
+  check("wide: nullptr is not wide", !HasWideChars(nullptr));
+  check("wide: empty is not wide", !HasWideChars(""));
+  check("wide: ascii is not wide", !HasWideChars("plain text"));
+  check("wide: Cyrillic is not wide",
+        !HasWideChars("\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82"));
+  check("wide: CJK is wide", HasWideChars("\xE4\xB8\xAD\xE6\x96\x87"));
+  check("wide: mixed ascii+CJK is wide",
+        HasWideChars("abc\xE4\xB8\xAD" "def"));
+
+  // ResolveFontPath policy with an injected existence predicate:
+  // relative path wins when it exists (installs that already work),
+  // base path is consulted only when fonts/ is not under the cwd.
+  {
+    existingPath = "fonts/Inter-Regular.ttf";
+    check("path: existing relative wins over base",
+          ResolveFontPath("ms0:/PSP/GAME/Reader/", "Inter-Regular.ttf",
+                          &TestExists) == "fonts/Inter-Regular.ttf");
+    existingPath = "ms0:/PSP/GAME/Reader/fonts/Inter-Regular.ttf";
+    check("path: base with trailing slash used when relative missing",
+          ResolveFontPath("ms0:/PSP/GAME/Reader/", "Inter-Regular.ttf",
+                          &TestExists) == existingPath);
+    check("path: base without trailing slash gets separator",
+          ResolveFontPath("ms0:/PSP/GAME/Reader", "Inter-Regular.ttf",
+                          &TestExists) == existingPath);
+    existingPath = "C:\\games\\reader\\fonts/Inter-Regular.ttf";
+    check("path: base ending in backslash gets no extra separator",
+          ResolveFontPath("C:\\games\\reader\\", "Inter-Regular.ttf",
+                          &TestExists) == existingPath);
+    existingPath = "unrelated";
+    check("path: empty base falls back to relative",
+          ResolveFontPath("", "Inter-Regular.ttf", &TestExists) ==
+              "fonts/Inter-Regular.ttf");
+    check("path: missing candidate falls back to relative",
+          ResolveFontPath("ms0:/PSP/GAME/Reader/", "Inter-Regular.ttf",
+                          &TestExists) == "fonts/Inter-Regular.ttf");
+    std::string longBase(300, 'a');
+    longBase += '/';
+    existingPath = longBase + "fonts/Inter-Regular.ttf";
+    check("path: overlong base rejected even if candidate exists",
+          ResolveFontPath(longBase, "Inter-Regular.ttf", &TestExists) ==
+              "fonts/Inter-Regular.ttf");
+  }
 }
 
 int main(int argc, char **argv) {
@@ -427,9 +539,6 @@ int main(int argc, char **argv) {
   // --- 6. Layout-side blank-line rules (the shared logic) ---
   layoutTests();
 
-  // --- 9. Font selection fallback (issue #7) ---
-  fontSelectionTests();
-
   // --- 7. Diagnostics logs for malformed markup ---
   expectLogFires("quote spanning '>' logs the pattern",
                  "<a href=\"x>foo <i>y</i> \">text</a>",
@@ -454,6 +563,9 @@ int main(int argc, char **argv) {
          "One|\\n|First|para.|\\n|Second|\\n|End.|\\n");
   expect("CJK char is standalone word", "ab\xE4\xB8\xAD" "cd",
          "ab|\xE4\xB8\xAD|cd");
+
+  // --- 9. Font selection fallback (issue #7) ---
+  fontSelectionTests();
 
   printf("\n%d passed, %d failed\n", passes, failures);
 
