@@ -18,11 +18,13 @@
 //   8. integration sanity (also covered by the --fuzz pass)
 //   9. font selection fallback (shared font_selection.h, issue #7)
 //   10. emphasis flags (extractor word flags, issue #10)
+//   11. line segment builder (shared line_segments.h, issue #10)
 
 #include "html_text_extractor.h"
 #include "debug_logger.h"
 #include "blank_line_layout.h"
 #include "font_selection.h"
+#include "line_segments.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -287,10 +289,12 @@ static void layoutTests() {
   // A fresh run of 2 emits exactly one blank slot with the contract fields.
   {
     TestLine slots[4] = {};
+    slots[0].segCount = 99; // poison: blank-line writer must zero it
     auto r = LayoutNewlineRun(7, 2, 0, 4, 10, false, -1, 9, slots);
     check("run of 2 emits one blank", r.emitted && r.newTotalLines == 1);
     check("blank slot has empty text and isBlank set",
-          slots[0].text[0] == '\0' && slots[0].isBlank);
+          slots[0].text[0] == '\0' && slots[0].isBlank &&
+              slots[0].segCount == 0);
     check("blank slot style/start/cache contract",
           slots[0].style == TextStyle::NORMAL && slots[0].startWordIdx == 7 &&
               slots[0].cacheKey == 0);
@@ -817,6 +821,153 @@ static void flagTests() {
   }
 }
 
+// --- Segment builder (shared line_segments.h, issue #10) ---
+struct TestSeg {
+  int start;
+  int len;
+  int width;
+  unsigned char flags;
+};
+
+struct SegCase {
+  const char *words[20];
+  int lens[20];
+  unsigned char flags[20];
+  int widths[20];
+  int spaces[4];
+  int n;
+  int cap;
+  bool nullFlags;
+};
+
+static SegCase MakeSegCase(const char *const *words,
+                           const unsigned char *flags, const int *widths,
+                           int n, int spaceAll, int cap,
+                           bool nullFlags = false) {
+  SegCase c = {};
+  c.n = n;
+  c.cap = cap;
+  c.nullFlags = nullFlags;
+  for (int f = 0; f < 4; f++)
+    c.spaces[f] = spaceAll;
+  for (int i = 0; i < n; i++) {
+    c.words[i] = words[i];
+    c.lens[i] = (int)strlen(words[i]);
+    c.flags[i] = flags ? flags[i] : 0;
+    c.widths[i] = widths ? widths[i] : 0;
+  }
+  return c;
+}
+
+static void RunSegCase(const char *name, const SegCase &c,
+                       const char *wantText, const char *wantSegs) {
+  TestSeg segs[8];
+  char text[256];
+  int flatSpaces[24] = {};
+  for (int f = 0; f < 4; f++)
+    flatSpaces[f] = c.spaces[f]; // NORMAL row (all styles NORMAL here)
+  TextStyle styles[20];
+  for (int i = 0; i < c.n; i++)
+    styles[i] = TextStyle::NORMAL;
+  int outLen = -1;
+  int segCount = BuildLineSegments(
+      c.words, c.lens, styles, c.nullFlags ? nullptr : c.flags, c.widths,
+      flatSpaces, 0, c.n, text, c.cap ? c.cap : 256, segs, 8, &outLen);
+  std::string gotText(text, outLen);
+  std::string gotSegs;
+  int tilePos = 0;
+  bool tiles = true;
+  for (int i = 0; i < segCount; i++) {
+    if (segs[i].start != tilePos)
+      tiles = false;
+    tilePos += segs[i].len;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%d,%d,%d,%d;", segs[i].start, segs[i].len,
+             (int)segs[i].flags, segs[i].width);
+    gotSegs += buf;
+  }
+  if (tilePos != outLen)
+    tiles = false;
+  if (tiles && gotText == wantText && gotSegs == wantSegs) {
+    passes++;
+    printf("PASS %s\n", name);
+  } else {
+    failures++;
+    printf("FAIL %s\n  got:  text=%s segs=%s tiles=%d\n  want: text=%s "
+           "segs=%s\n",
+           name, gotText.c_str(), gotSegs.c_str(), (int)tiles, wantText,
+           wantSegs);
+  }
+}
+
+static void segmentTests() {
+  printf("--- line segment builder (shared line_segments.h) ---\n");
+  {
+    const char *w[] = {"a", "b", "c", "d"};
+    unsigned char f[] = {0, 1, 1, 0};
+    int wd[] = {10, 10, 10, 10};
+    RunSegCase("mixed run tiles text with boundary before space",
+               MakeSegCase(w, f, wd, 4, 5, 0), "a b c d",
+               "0,1,0,10;1,4,1,30;5,2,0,15;");
+  }
+  {
+    const char *w[] = {"Bold", "x", "plain"};
+    unsigned char f[] = {1, 1, 0};
+    int wd[] = {40, 10, 50};
+    RunSegCase("first-word flagged line",
+               MakeSegCase(w, f, wd, 3, 5, 0), "Bold x plain",
+               "0,6,1,55;6,6,0,55;");
+  }
+  {
+    const char *w[] = {"a", "b"};
+    unsigned char f[] = {1, 1};
+    int wd[] = {10, 10};
+    RunSegCase("uniform flagged line is one segment",
+               MakeSegCase(w, f, wd, 2, 5, 0), "a b", "0,3,1,25;");
+  }
+  {
+    const char *w[] = {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j",
+                       "k", "l", "m", "n", "o", "p", "q", "r", "s", "t"};
+    unsigned char f[20];
+    int wd[20];
+    for (int i = 0; i < 20; i++) {
+      f[i] = (unsigned char)(i % 2);
+      wd[i] = 10;
+    }
+    RunSegCase("overflow beyond 8 segments merges into last",
+               MakeSegCase(w, f, wd, 20, 5, 0),
+               "a b c d e f g h i j k l m n o p q r s t",
+               "0,1,0,10;1,2,1,15;3,2,0,15;5,2,1,15;7,2,0,15;9,2,1,15;"
+               "11,2,0,15;13,26,1,195;");
+  }
+  {
+    const char *w[] = {"aaaa", "bbbb", "cccc"};
+    unsigned char f[] = {0, 1, 1};
+    int wd[] = {10, 10, 10};
+    RunSegCase("truncation at line cap tiles truncated text",
+               MakeSegCase(w, f, wd, 3, 5, 10), "aaaa", "0,4,0,10;");
+  }
+  {
+    const char *w[] = {"aa", "bb", "cc"};
+    unsigned char f[] = {0, 1, 1};
+    int wd[] = {20, 20, 20};
+    RunSegCase("boundary just inside the cap",
+               MakeSegCase(w, f, wd, 3, 5, 10), "aa bb cc",
+               "0,2,0,20;2,6,1,50;");
+  }
+  {
+    RunSegCase("empty range", MakeSegCase(nullptr, nullptr, nullptr, 0, 5, 0),
+               "", "");
+  }
+  {
+    const char *w[] = {"a", "b"};
+    int wd[] = {10, 10};
+    RunSegCase("nullptr flags array yields one plain segment",
+               MakeSegCase(w, nullptr, wd, 2, 5, 0, true), "a b",
+               "0,3,0,25;");
+  }
+}
+
 int main(int argc, char **argv) {
   DebugLogger::Init();
 
@@ -945,6 +1096,9 @@ int main(int argc, char **argv) {
 
   // --- 10. Emphasis flags (issue #10) ---
   flagTests();
+
+  // --- 11. Line segment builder (issue #10) ---
+  segmentTests();
 
   printf("\n%d passed, %d failed\n", passes, failures);
 

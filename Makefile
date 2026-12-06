@@ -33,6 +33,7 @@ HOSTCXX ?= c++
 host-test: tests/host_test.cpp tests/stubs/text_renderer.h \
            tests/stubs/debug_logger.h tests/stubs/html_text_extractor.h \
            src/core/blank_line_layout.h \
+           src/core/line_segments.h \
            src/renderer/font_selection.h \
            src/parser/html_text_extractor.cpp
 	cmp -s tests/stubs/html_text_extractor.h include/html_text_extractor.h || { echo 'tests/stubs/html_text_extractor.h is out of sync with include/html_text_extractor.h - refresh it with: cp include/html_text_extractor.h tests/stubs/'; exit 1; }
