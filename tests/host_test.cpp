@@ -15,7 +15,7 @@
 //   5. heading style lifecycle
 //   6. the layout-side blank-line rules (shared blank_line_layout.h)
 //   7. diagnostics logs for malformed markup
-//   8. memory-safety edges (also covered by the --fuzz pass)
+//   8. integration sanity (also covered by the --fuzz pass)
 //   9. font selection fallback (shared font_selection.h, issue #7)
 
 #include "html_text_extractor.h"
@@ -298,10 +298,12 @@ static void layoutTests() {
 }
 
 // Injected existence predicate for ResolveFontPath tests: only the
-// exact current existingPath "exists".
+// exact current existingPath/existingPath2 "exist" (two slots so the
+// both-exist precedence case can be pinned).
 static std::string existingPath;
+static std::string existingPath2;
 static bool TestExists(const std::string &path) {
-  return path == existingPath;
+  return path == existingPath || path == existingPath2;
 }
 
 // Issue #7: on device some styles' primary font failed to load while
@@ -354,6 +356,10 @@ static void fontSelectionTests() {
         PickFont(P, F, PN, FN, FontMode::INTER_ONLY, true) == P);
   check("FALLBACK_ONLY ignores wide text",
         PickFont(P, F, PN, FN, FontMode::FALLBACK_ONLY, true) == F);
+  check("INTER_ONLY wide borrow still prefers primary NORMAL",
+        PickFont(NONE, NONE, PN, FN, FontMode::INTER_ONLY, true) == PN);
+  check("FALLBACK_ONLY wide borrow still prefers fallback NORMAL",
+        PickFont(NONE, NONE, PN, FN, FontMode::FALLBACK_ONLY, true) == FN);
 
   // AnyLoaded: a map full of failed (zero) entries is not "valid" —
   // this is the exact lie !fonts.empty() told in issue #7.
@@ -367,6 +373,16 @@ static void fontSelectionTests() {
     check("AnyLoaded empty map is false", !AnyLoaded<int>(empty));
     check("AnyLoaded all-zero map is false", !AnyLoaded<int>(allZero));
     check("AnyLoaded one loaded entry is true", AnyLoaded<int>(oneLoaded));
+    // The renderer validity OR, pinned so reverting IsValid to a
+    // single-map emptiness check fails the suite.
+    check("AnyFontLoaded both empty is false",
+          !AnyFontLoaded<int>(empty, empty));
+    check("AnyFontLoaded both all-zero is false",
+          !AnyFontLoaded<int>(allZero, allZero));
+    check("AnyFontLoaded primary-only loaded is true",
+          AnyFontLoaded<int>(oneLoaded, allZero));
+    check("AnyFontLoaded fallback-only loaded is true",
+          AnyFontLoaded<int>(allZero, oneLoaded));
   }
 
   // FindFont/PickFontFromMaps glue: absent keys and zero values both
@@ -393,6 +409,10 @@ static void fontSelectionTests() {
     check("style with both families missing borrows primary NORMAL",
           PickFontFromMaps<int>(primaries, fallbacks, TextStyle::H2,
                                 FontMode::SMART, false) == PN);
+    fallbacks[TextStyle::NORMAL] = FN;
+    check("wide SMART borrow via maps prefers fallback NORMAL",
+          PickFontFromMaps<int>(primaries, fallbacks, TextStyle::H2,
+                                FontMode::SMART, true) == FN);
   }
 
   // HasWideChars: Cyrillic must stay with Inter (0xD0/0xD1 lead
@@ -405,6 +425,10 @@ static void fontSelectionTests() {
   check("wide: CJK is wide", HasWideChars("\xE4\xB8\xAD\xE6\x96\x87"));
   check("wide: mixed ascii+CJK is wide",
         HasWideChars("abc\xE4\xB8\xAD" "def"));
+  check("wide: lead byte 0xE0 is wide", HasWideChars("\xE0\x80\x80"));
+  check("wide: lead byte 0xEF is wide", HasWideChars("\xEF\xBF\xBF"));
+  check("wide: lead byte 0xF0 is not wide",
+        !HasWideChars("\xF0\x90\x80\x80"));
 
   // ResolveFontPath policy with an injected existence predicate:
   // relative path wins when it exists (installs that already work),
@@ -435,8 +459,29 @@ static void fontSelectionTests() {
     std::string longBase(300, 'a');
     longBase += '/';
     existingPath = longBase + "fonts/Inter-Regular.ttf";
+    existingPath2 = "";
     check("path: overlong base rejected even if candidate exists",
           ResolveFontPath(longBase, "Inter-Regular.ttf", &TestExists) ==
+              "fonts/Inter-Regular.ttf");
+    // Both exist: relative must win (a base-first resolver fails here).
+    existingPath = "fonts/Inter-Regular.ttf";
+    existingPath2 = "ms0:/PSP/GAME/Reader/fonts/Inter-Regular.ttf";
+    check("path: relative wins when both exist",
+          ResolveFontPath("ms0:/PSP/GAME/Reader/", "Inter-Regular.ttf",
+                          &TestExists) == "fonts/Inter-Regular.ttf");
+    existingPath2 = "";
+    // Cap boundary: 240 accepted, 241 rejected.
+    std::string capBase(239, 'a');
+    capBase += '/';
+    existingPath = capBase + "fonts/Inter-Regular.ttf";
+    check("path: base of exactly 240 accepted",
+          ResolveFontPath(capBase, "Inter-Regular.ttf", &TestExists) ==
+              existingPath);
+    std::string overCapBase(240, 'a');
+    overCapBase += '/';
+    existingPath = overCapBase + "fonts/Inter-Regular.ttf";
+    check("path: base of 241 rejected",
+          ResolveFontPath(overCapBase, "Inter-Regular.ttf", &TestExists) ==
               "fonts/Inter-Regular.ttf");
   }
 }

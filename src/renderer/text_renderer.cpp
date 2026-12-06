@@ -58,7 +58,7 @@ static std::string ResolveFontFile(const char *filename) {
 // path exists but cannot be opened as a font.
 static std::string BaseCandidate(const std::string &relative) {
   const std::string &base = BasePathString();
-  if (base.empty())
+  if (base.empty() || base.size() > 240)
     return relative;
   std::string candidate = base;
   char last = candidate[candidate.size() - 1];
@@ -113,8 +113,7 @@ void TextRenderer::SetFontMode(FontMode mode) {
 }
 
 bool TextRenderer::IsValid() const {
-  return AnyLoaded<TTF_Font *>(fonts) ||
-         AnyLoaded<TTF_Font *>(fallbackFonts);
+  return AnyFontLoaded<TTF_Font *>(fonts, fallbackFonts);
 }
 
 TTF_Font *TextRenderer::SelectFont(TextStyle style, const char *text) const {

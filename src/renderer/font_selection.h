@@ -32,6 +32,15 @@ bool AnyLoaded(const MapT &map) {
   return false;
 }
 
+// Renderer validity: usable if either family loaded anything. This
+// OR is the exact semantics !fonts.empty() got wrong (a map holding
+// only failed nullptr entries counted as valid), so it lives here
+// where the host tests can pin it.
+template <typename FontT, typename MapT>
+bool AnyFontLoaded(const MapT &primaryMap, const MapT &fallbackMap) {
+  return AnyLoaded<FontT>(primaryMap) || AnyLoaded<FontT>(fallbackMap);
+}
+
 // Map lookup that never inserts: probing a style that failed to load
 // must not create a nullptr entry (operator[] would).
 template <typename FontT, typename MapT>
