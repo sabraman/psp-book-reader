@@ -30,8 +30,8 @@ PSP-BookReader is a C++/SDL2 homebrew app for reading EPUB books on real PSP har
 
 1.  Download the latest packaged release from the [GitHub Releases page](https://github.com/sabraman/psp-book-reader/releases/latest), or build it yourself with the PSP toolchain.
 2.  Copy the app folder containing `EBOOT.PBP` to `PSP/GAME/` on your Memory Stick.
-3.  Keep the bundled `fonts/` assets alongside the app files.
-4.  Place your `.epub` files where the app can index them.
+3.  Keep the bundled `fonts/` assets alongside the app files. The app resolves `fonts/`, `books/`, and its settings relative to the `EBOOT.PBP` folder itself, so keep that layout together — files left in a loader's working directory (e.g. the Memory Stick root) are no longer picked up.
+4.  Place your `.epub` files in the app folder's `books/` directory.
 5.  Launch the app from the PSP Game menu.
 
 ## Controls

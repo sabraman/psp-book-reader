@@ -35,17 +35,24 @@ static bool FileExists(const std::string &path) {
 // policy in font_selection.h prefers the relative path when it
 // exists and only then consults the base path; the base path itself
 // never changes during a run, so it is resolved once per process.
+// Set from main() via SetExecutableDir() before the first LoadFont.
+static std::string g_executableDir;
+
 static const std::string &BasePathString() {
-  static std::string base;
-  static bool resolved = false;
-  if (!resolved) {
-    resolved = true;
+  // Magic static: resolved once, thread-safe by construction. The
+  // executable dir wins over SDL_GetBasePath() because the PSP SDL
+  // base path is cwd-based, while the executable dir is where the
+  // release layout actually puts fonts/.
+  static const std::string base = [] {
+    if (!g_executableDir.empty())
+      return g_executableDir;
     char *path = SDL_GetBasePath();
-    if (path) {
-      base = path;
-      SDL_free(path);
-    }
-  }
+    if (!path)
+      return std::string();
+    std::string resolvedPath = path;
+    SDL_free(path);
+    return resolvedPath;
+  }();
   return base;
 }
 
@@ -57,14 +64,7 @@ static std::string ResolveFontFile(const char *filename) {
 // relative path), used as a second attempt when the first resolved
 // path exists but cannot be opened as a font.
 static std::string BaseCandidate(const std::string &relative) {
-  const std::string &base = BasePathString();
-  if (base.empty() || base.size() > 240)
-    return relative;
-  std::string candidate = base;
-  char last = candidate[candidate.size() - 1];
-  if (last != '/' && last != '\\')
-    candidate += '/';
-  return candidate + relative;
+  return JoinBasePath(BasePathString(), relative);
 }
 
 void TextRenderer::Shutdown() {
@@ -85,6 +85,15 @@ void TextRenderer::CloseFonts() {
   }
   fonts.clear();
   fallbackFonts.clear();
+  // A later LoadFont must re-attempt even at the same scale.
+  // (LoadFont calls CloseFonts() first, then sets loadAttempted
+  // again after the loads, so this does not defeat the latch.)
+  loadAttempted = false;
+}
+
+void TextRenderer::SetExecutableDir(const char *dir) {
+  if (dir)
+    g_executableDir = dir;
 }
 
 void TextRenderer::CleanupCache() {
@@ -153,16 +162,18 @@ bool TextRenderer::LoadFont(float scale) {
     if (!fonts[style] && primaryAlt != primaryPath)
       fonts[style] = TTF_OpenFont(primaryAlt.c_str(), size);
     if (!fonts[style]) {
-      DebugLogger::Log("Failed loading primary font %d: %s", (int)style,
-                       TTF_GetError());
+      DebugLogger::Log("Failed loading primary font %d (%s; %s): %s",
+                       (int)style, primaryPath.c_str(),
+                       primaryAlt.c_str(), TTF_GetError());
     }
 
     fallbackFonts[style] = TTF_OpenFont(fallbackPath.c_str(), size);
     if (!fallbackFonts[style] && fallbackAlt != fallbackPath)
       fallbackFonts[style] = TTF_OpenFont(fallbackAlt.c_str(), size);
     if (!fallbackFonts[style]) {
-      DebugLogger::Log("Failed loading fallback font %d: %s", (int)style,
-                       TTF_GetError());
+      DebugLogger::Log("Failed loading fallback font %d (%s; %s): %s",
+                       (int)style, fallbackPath.c_str(),
+                       fallbackAlt.c_str(), TTF_GetError());
     }
   };
 
@@ -176,8 +187,9 @@ bool TextRenderer::LoadFont(float scale) {
   loadAttempted = true;
   // Partial loads still return true: SelectFont falls back per style.
   // A total failure is terminal for this scale (loadAttempted), so a
-  // broken install does not redo twelve failed opens on every book
-  // open; changing the font scale re-attempts.
+  // broken install does not redo up to 24 failed opens (6 styles x
+  // 2 families x 2 candidate paths) on every book open; changing
+  // the font scale re-attempts.
   return IsValid();
 }
 
@@ -336,7 +348,12 @@ int TextRenderer::GetLineHeight(TextStyle style) {
   // Nothing loaded at all: return a nominal height so layout stays
   // well-defined (text renders nothing, paging must not divide by
   // zero). processLayout also guards stepY as a second line.
-  int nominal = (int)(18 * fontScale);
+  float scale = fontScale;
+  if (scale < 0.25f)
+    scale = 0.25f;
+  if (scale > 8.0f)
+    scale = 8.0f;
+  int nominal = (int)(18 * scale);
   return nominal < 8 ? 8 : nominal;
 }
 void TextRenderer::SetTheme(Theme theme) {

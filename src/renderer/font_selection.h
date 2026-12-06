@@ -17,6 +17,7 @@
 
 #include "text_renderer.h"
 
+#include <cstddef>
 #include <string>
 
 // True if any entry in a style->font map actually loaded. A map can
@@ -62,6 +63,11 @@ inline bool HasWideChars(const char *text) {
   return false;
 }
 
+// Upper bound for an externally supplied base path. PSP install
+// paths are short; refusing absurd lengths keeps the copy bounded
+// on the tiny PSP heap.
+static const size_t kMaxBasePathLen = 240;
+
 template <typename FontT>
 FontT PickFont(FontT primary, FontT fallback, FontT primaryNormal,
                FontT fallbackNormal, FontMode mode, bool wideText) {
@@ -94,14 +100,37 @@ FontT PickFontFromMaps(const MapT &primaries, const MapT &fallbacks,
                        TextStyle style, FontMode mode, bool wideText) {
   FontT primary = FindFont<FontT>(primaries, style);
   FontT fallback = FindFont<FontT>(fallbacks, style);
-  FontT picked = PickFont(primary, fallback, primary, fallback, mode,
-                          wideText);
+  FontT picked = FontT();
+  if (mode == FontMode::FALLBACK_ONLY) {
+    picked = fallback ? fallback : primary;
+  } else if (mode == FontMode::INTER_ONLY) {
+    picked = primary ? primary : fallback;
+  } else { // FontMode::SMART
+    picked = (wideText && fallback) ? fallback : primary;
+    if (!picked)
+      picked = fallback;
+  }
   if (picked)
     return picked;
+  // The style has no font in either family: borrow NORMAL with the
+  // same family preference (PickFont with no style font to pick).
   FontT primaryNormal = FindFont<FontT>(primaries, TextStyle::NORMAL);
   FontT fallbackNormal = FindFont<FontT>(fallbacks, TextStyle::NORMAL);
   return PickFont(primaryNormal, fallbackNormal, primaryNormal,
                   fallbackNormal, mode, wideText);
+}
+
+// Join a base directory and a relative path with exactly one
+// separator. Overlong or empty bases yield the relative path itself.
+inline std::string JoinBasePath(const std::string &basePath,
+                                const std::string &relative) {
+  if (basePath.empty() || basePath.size() > kMaxBasePathLen)
+    return relative;
+  std::string candidate = basePath;
+  char last = candidate[candidate.size() - 1];
+  if (last != '/' && last != '\\')
+    candidate += '/';
+  return candidate + relative;
 }
 
 // Resolve a file in the fonts/ directory next to the executable. The
@@ -117,14 +146,8 @@ inline std::string ResolveFontPath(
   std::string relative = std::string("fonts/") + filename;
   if (exists(relative))
     return relative;
-  if (!basePath.empty() && basePath.size() <= 240) {
-    std::string candidate = basePath;
-    char last = candidate[candidate.size() - 1];
-    if (last != '/' && last != '\\')
-      candidate += '/';
-    candidate += relative;
-    if (exists(candidate))
-      return candidate;
-  }
+  std::string candidate = JoinBasePath(basePath, relative);
+  if (candidate != relative && exists(candidate))
+    return candidate;
   return relative;
 }

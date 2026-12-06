@@ -33,6 +33,11 @@ public:
 
   void SetFontMode(FontMode mode);
 
+  // Directory containing the executable (from argv[0] in main),
+  // used as the font base path even when chdir to it failed. Must
+  // be called before the first LoadFont().
+  void SetExecutableDir(const char *dir);
+
   void RenderText(const char *text, int x, int y, uint32_t color,
                   TextStyle style = TextStyle::NORMAL, float angle = 0.0f);
   void RenderTextWithKey(const char *text, uint64_t key, int x, int y,

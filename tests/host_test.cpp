@@ -406,13 +406,23 @@ static void fontSelectionTests() {
           PickFontFromMaps<int>(primaries, fallbacks, TextStyle::NORMAL,
                                 FontMode::SMART, false) == NONE);
     primaries[TextStyle::NORMAL] = PN;
+    size_t primBefore = primaries.size();
+    size_t fallBefore = fallbacks.size();
     check("style with both families missing borrows primary NORMAL",
           PickFontFromMaps<int>(primaries, fallbacks, TextStyle::H2,
                                 FontMode::SMART, false) == PN);
+    check("PickFontFromMaps probing a missing style inserts nothing",
+          primaries.size() == primBefore &&
+              fallbacks.size() == fallBefore);
     fallbacks[TextStyle::NORMAL] = FN;
+    primBefore = primaries.size();
+    fallBefore = fallbacks.size();
     check("wide SMART borrow via maps prefers fallback NORMAL",
           PickFontFromMaps<int>(primaries, fallbacks, TextStyle::H2,
                                 FontMode::SMART, true) == FN);
+    check("wide PickFontFromMaps probing inserts nothing",
+          primaries.size() == primBefore &&
+              fallbacks.size() == fallBefore);
   }
 
   // HasWideChars: Cyrillic must stay with Inter (0xD0/0xD1 lead
