@@ -98,6 +98,10 @@ cp "$ROOT/RELEASE_PACKAGE_README.txt" "$STAGE/PSP-BookReader/README.txt"
 
 mkdir -p "$(dirname "$OUTPUT")"
 OUTPUT=$(cd "$(dirname "$OUTPUT")" && pwd)/$(basename "$OUTPUT")
+if [[ -d "$OUTPUT" ]]; then
+  echo "Output path is a directory: $OUTPUT" >&2
+  exit 1
+fi
 # Always build a fresh archive. Updating an existing zip with `zip -r`
 # would preserve stale entries from earlier packaging runs.
 TMP_DIR=$(mktemp -d "$(dirname "$OUTPUT")/.psp-package.XXXXXX")

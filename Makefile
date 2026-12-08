@@ -47,9 +47,17 @@ host-test: tests/host_test.cpp tests/stubs/text_renderer.h \
 	./host-test --fuzz 20000; rc=$$?; rm -f host-test; rm -rf host-test.dSYM; exit $$rc
 
 # User-facing release archive (requires a built EBOOT.PBP).
-PACKAGE_VERSION ?= $(shell git describe --tags --always --dirty)
+# Command-line/environment values are kept literal: a version such as
+# '$(shell touch pwned)' must reach the script's validator, not execute
+# during make expansion. Only the default is evaluated by git.
+ifneq ($(filter command line environment,$(origin PACKAGE_VERSION)),)
+override PACKAGE_VERSION := $(value PACKAGE_VERSION)
+else
+PACKAGE_VERSION := $(shell git describe --tags --always --dirty)
+endif
+PACKAGE_VERSION_NORMALIZED = $(patsubst v%,%,$(PACKAGE_VERSION))
 PACKAGE_SOURCE ?= $(CURDIR)
-PACKAGE_OUTPUT ?= $(CURDIR)/PSP-BookReader-v$(PACKAGE_VERSION).zip
+PACKAGE_OUTPUT ?= $(CURDIR)/PSP-BookReader-v$(PACKAGE_VERSION_NORMALIZED).zip
 export PACKAGE_VERSION
 .PHONY: package package-smoke
 package:

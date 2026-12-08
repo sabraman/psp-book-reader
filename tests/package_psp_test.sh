@@ -28,6 +28,10 @@ mkdir -p "$SRC/fonts"
 printf '\0PBP' > "$SRC/EBOOT.PBP"
 printf '\0\1\0\0' > "$SRC/fonts/Inter-Regular.ttf"
 printf '\0\1\0\0' > "$SRC/fonts/DroidSansFallback.ttf"
+# Decoys must never leak into the release archive.
+mkdir -p "$SRC/books"
+printf 'private epub\n' > "$SRC/books/private.epub"
+printf 'unrelated\n' > "$SRC/notes.txt"
 
 # Absolute paths with spaces, exact manifest, and byte-for-byte contents.
 OUT="$TMP/out dir/package.zip"
@@ -88,14 +92,28 @@ rm -rf "$TMP/invalid-input"
 cp -R "$SRC" "$TMP/invalid-input"
 : > "$TMP/invalid-input/EBOOT.PBP"
 expect_failure bash "$SCRIPT" 1.0.0 "$TMP/invalid-input" "$TMP/invalid-input.zip"
+[[ ! -e "$TMP/invalid-input.zip" ]] || fail "empty EBOOT produced an archive"
 rm -rf "$TMP/invalid-input"
 cp -R "$SRC" "$TMP/invalid-input"
 printf 'not a pbp\n' > "$TMP/invalid-input/EBOOT.PBP"
 expect_failure bash "$SCRIPT" 1.0.0 "$TMP/invalid-input" "$TMP/invalid-input.zip"
+[[ ! -e "$TMP/invalid-input.zip" ]] || fail "bad PBP signature produced an archive"
 rm -rf "$TMP/invalid-input"
 cp -R "$SRC" "$TMP/invalid-input"
-dd if=/dev/zero of="$TMP/invalid-input/fonts/DroidSansFallback.ttf" bs=1048576 count=9 2>/dev/null
+: > "$TMP/invalid-input/fonts/Inter-Regular.ttf"
 expect_failure bash "$SCRIPT" 1.0.0 "$TMP/invalid-input" "$TMP/invalid-input.zip"
+[[ ! -e "$TMP/invalid-input.zip" ]] || fail "empty font produced an archive"
+rm -rf "$TMP/invalid-input"
+cp -R "$SRC" "$TMP/invalid-input"
+printf 'not a ttf\n' > "$TMP/invalid-input/fonts/Inter-Regular.ttf"
+expect_failure bash "$SCRIPT" 1.0.0 "$TMP/invalid-input" "$TMP/invalid-input.zip"
+[[ ! -e "$TMP/invalid-input.zip" ]] || fail "bad TTF signature produced an archive"
+rm -rf "$TMP/invalid-input"
+cp -R "$SRC" "$TMP/invalid-input"
+# Keep a valid TTF signature so this specifically exercises the size cap.
+{ printf '\0\1\0\0'; dd if=/dev/zero bs=1048576 count=9 2>/dev/null; } > "$TMP/invalid-input/fonts/DroidSansFallback.ttf"
+expect_failure bash "$SCRIPT" 1.0.0 "$TMP/invalid-input" "$TMP/invalid-input.zip"
+[[ ! -e "$TMP/invalid-input.zip" ]] || fail "oversized font produced an archive"
 pass "empty, invalid-signature, and oversized inputs are rejected"
 
 # Unsafe versions are rejected before any output is written.
@@ -109,7 +127,10 @@ pass "invalid versions are rejected"
 # An unwritable output parent fails instead of reporting success.
 printf 'not a directory\n' > "$TMP/not-a-dir"
 expect_failure bash "$SCRIPT" 1.0.0 "$SRC" "$TMP/not-a-dir/out.zip"
-pass "output write failure is reported"
+mkdir "$TMP/output-is-directory"
+expect_failure bash "$SCRIPT" 1.0.0 "$SRC" "$TMP/output-is-directory"
+[[ ! -e "$TMP/output-is-directory/package.zip" ]] || fail "directory output received a nested archive"
+pass "output write failures and directory outputs are reported"
 
 # Default version comes from git describe and the default archive name
 # is PSP-BookReader-v<version>.zip.
@@ -140,12 +161,20 @@ cp "$ROOT/RELEASE_PACKAGE_README.txt" "$MAKEROOT/RELEASE_PACKAGE_README.txt"
 cp "$SRC/EBOOT.PBP" "$MAKEROOT/EBOOT.PBP"
 cp "$SRC/fonts/Inter-Regular.ttf" "$SRC/fonts/DroidSansFallback.ttf" "$MAKEROOT/fonts/"
 cp "$ROOT/fonts/LICENSE-Inter-OFL.txt" "$ROOT/fonts/LICENSE-DroidSansFallback-Apache-2.0.txt" "$MAKEROOT/fonts/"
+make -s -C "$MAKEROOT" package PACKAGE_VERSION=v4.0.0
+[[ -f "$MAKEROOT/PSP-BookReader-v4.0.0.zip" ]] || fail "make package default naming failed"
+[[ ! -e "$MAKEROOT/PSP-BookReader-vv4.0.0.zip" ]] || fail "make package double-prefixed v"
 make -s -C "$MAKEROOT" package PACKAGE_VERSION=v4.0.0 PACKAGE_OUTPUT="$TMP/make package.zip"
 [[ -f "$TMP/make package.zip" ]] || fail "make package target failed"
 expect_failure make -s -C "$MAKEROOT" package \
   'PACKAGE_VERSION=v4.0.0";touch pwned;#' PACKAGE_OUTPUT="$TMP/injected.zip"
 [[ ! -e "$MAKEROOT/pwned" ]] || fail "PACKAGE_VERSION shell injection executed"
+# The literal $(shell ...) is the injection canary; do not expand it here.
+# shellcheck disable=SC2016
+expect_failure make -s -C "$MAKEROOT" package \
+  'PACKAGE_VERSION=$(shell touch pwned)' PACKAGE_OUTPUT="$TMP/injected.zip"
+[[ ! -e "$MAKEROOT/pwned" ]] || fail "PACKAGE_VERSION make expansion executed"
 [[ ! -e "$TMP/injected.zip" ]] || fail "injected version produced an archive"
-pass "make package target and version-injection rejection"
+pass "make package target, default naming, and version-injection rejection"
 
 echo "All packaging tests passed"
