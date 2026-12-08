@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y g++ make
+
+      - name: Build and test
+        run: make host-test
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y cppcheck
+
+      - name: cppcheck
+        run: cppcheck --enable=warning,performance --error-exitcode=1 --inline-suppr src/ include/ -i lib/
+
+  release-smoke:
+    name: Release packaging smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install deps
+        run: sudo apt-get update && sudo apt-get install -y zip unzip
+
+      - name: Package a fixture and verify the archive
+        run: |
+          bash -n tools/package_psp.sh
+          tmp=$(mktemp -d)
+          mkdir -p "$tmp/source/fonts"
+          printf 'fixture\n' > "$tmp/source/EBOOT.PBP"
+          cp fonts/Inter-Regular.ttf fonts/DroidSansFallback.ttf "$tmp/source/fonts/"
+          bash tools/package_psp.sh 0.0.0 "$tmp/source" "$tmp/package.zip"
+          unzip -t "$tmp/package.zip"
+          unzip -Z1 "$tmp/package.zip" | grep -Fx 'PSP-BookReader/EBOOT.PBP'
+          unzip -Z1 "$tmp/package.zip" | grep -Fx 'PSP-BookReader/fonts/Inter-Regular.ttf'
+          unzip -Z1 "$tmp/package.zip" | grep -Fx 'PSP-BookReader/fonts/DroidSansFallback.ttf'
+          unzip -p "$tmp/package.zip" PSP-BookReader/README.txt | grep -F "books/"

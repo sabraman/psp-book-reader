@@ -45,3 +45,9 @@ host-test: tests/host_test.cpp tests/stubs/text_renderer.h \
 	  -Itests/stubs -Isrc/core -Isrc/renderer -Iinclude tests/host_test.cpp \
 	  src/parser/html_text_extractor.cpp -o host-test
 	./host-test --fuzz 20000; rc=$$?; rm -f host-test; rm -rf host-test.dSYM; exit $$rc
+
+# User-facing release archive (requires a built EBOOT.PBP).
+PACKAGE_VERSION ?= $(shell git describe --tags --always --dirty)
+.PHONY: package
+package: EBOOT.PBP
+	bash tools/package_psp.sh "$(PACKAGE_VERSION)"
