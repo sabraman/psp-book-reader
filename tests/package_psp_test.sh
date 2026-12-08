@@ -25,9 +25,9 @@ pass() {
 
 SRC="$TMP/source dir"
 mkdir -p "$SRC/fonts"
-printf 'fixture eboot\n' > "$SRC/EBOOT.PBP"
-printf 'fixture inter\n' > "$SRC/fonts/Inter-Regular.ttf"
-printf 'fixture droid\n' > "$SRC/fonts/DroidSansFallback.ttf"
+printf '\0PBP' > "$SRC/EBOOT.PBP"
+printf '\0\1\0\0' > "$SRC/fonts/Inter-Regular.ttf"
+printf '\0\1\0\0' > "$SRC/fonts/DroidSansFallback.ttf"
 
 # Absolute paths with spaces, exact manifest, and byte-for-byte contents.
 OUT="$TMP/out dir/package.zip"
@@ -38,9 +38,12 @@ cat > "$TMP/expected-manifest" <<'EOF'
 PSP-BookReader/
 PSP-BookReader/README.txt
 PSP-BookReader/EBOOT.PBP
+PSP-BookReader/books/
 PSP-BookReader/fonts/
 PSP-BookReader/fonts/DroidSansFallback.ttf
 PSP-BookReader/fonts/Inter-Regular.ttf
+PSP-BookReader/fonts/LICENSE-DroidSansFallback-Apache-2.0.txt
+PSP-BookReader/fonts/LICENSE-Inter-OFL.txt
 EOF
 unzip -Z1 "$OUT" | sort > "$TMP/actual-manifest"
 sort "$TMP/expected-manifest" > "$TMP/expected-manifest.sorted"
@@ -51,6 +54,8 @@ cmp "$SRC/EBOOT.PBP" "$TMP/extracted/PSP-BookReader/EBOOT.PBP"
 cmp "$SRC/fonts/Inter-Regular.ttf" "$TMP/extracted/PSP-BookReader/fonts/Inter-Regular.ttf"
 cmp "$SRC/fonts/DroidSansFallback.ttf" "$TMP/extracted/PSP-BookReader/fonts/DroidSansFallback.ttf"
 cmp "$ROOT/RELEASE_PACKAGE_README.txt" "$TMP/extracted/PSP-BookReader/README.txt"
+cmp "$ROOT/fonts/LICENSE-Inter-OFL.txt" "$TMP/extracted/PSP-BookReader/fonts/LICENSE-Inter-OFL.txt"
+cmp "$ROOT/fonts/LICENSE-DroidSansFallback-Apache-2.0.txt" "$TMP/extracted/PSP-BookReader/fonts/LICENSE-DroidSansFallback-Apache-2.0.txt"
 pass "absolute paths, spaces, exact manifest, and packaged bytes"
 
 # Re-running packaging must replace, not update, an existing archive.
@@ -78,8 +83,24 @@ for required in EBOOT.PBP fonts/Inter-Regular.ttf fonts/DroidSansFallback.ttf; d
 done
 pass "missing required files fail cleanly"
 
+# Empty files, bad signatures, and oversized inputs are rejected.
+rm -rf "$TMP/invalid-input"
+cp -R "$SRC" "$TMP/invalid-input"
+: > "$TMP/invalid-input/EBOOT.PBP"
+expect_failure bash "$SCRIPT" 1.0.0 "$TMP/invalid-input" "$TMP/invalid-input.zip"
+rm -rf "$TMP/invalid-input"
+cp -R "$SRC" "$TMP/invalid-input"
+printf 'not a pbp\n' > "$TMP/invalid-input/EBOOT.PBP"
+expect_failure bash "$SCRIPT" 1.0.0 "$TMP/invalid-input" "$TMP/invalid-input.zip"
+rm -rf "$TMP/invalid-input"
+cp -R "$SRC" "$TMP/invalid-input"
+dd if=/dev/zero of="$TMP/invalid-input/fonts/DroidSansFallback.ttf" bs=1048576 count=9 2>/dev/null
+expect_failure bash "$SCRIPT" 1.0.0 "$TMP/invalid-input" "$TMP/invalid-input.zip"
+pass "empty, invalid-signature, and oversized inputs are rejected"
+
 # Unsafe versions are rejected before any output is written.
-for version in 'bad version' '../escape' 'v1.2.3";printf INJECTED;#'; do
+long_version=$(printf '%070d' 0)
+for version in 'bad version' '../escape' "$long_version" 'v1.2.3";printf INJECTED;#'; do
   expect_failure bash "$SCRIPT" "$version" "$SRC" "$TMP/invalid.zip"
   [[ ! -e "$TMP/invalid.zip" ]] || fail "invalid version produced an archive"
 done
@@ -98,6 +119,7 @@ cp "$SCRIPT" "$GITROOT/tools/package_psp.sh"
 cp "$ROOT/RELEASE_PACKAGE_README.txt" "$GITROOT/RELEASE_PACKAGE_README.txt"
 cp "$SRC/EBOOT.PBP" "$GITROOT/EBOOT.PBP"
 cp "$SRC/fonts/Inter-Regular.ttf" "$SRC/fonts/DroidSansFallback.ttf" "$GITROOT/fonts/"
+cp "$ROOT/fonts/LICENSE-Inter-OFL.txt" "$ROOT/fonts/LICENSE-DroidSansFallback-Apache-2.0.txt" "$GITROOT/fonts/"
 git -C "$GITROOT" init -q
 git -C "$GITROOT" config user.email 'package-test@example.invalid'
 git -C "$GITROOT" config user.name 'Package Test'
@@ -117,6 +139,7 @@ cp "$SCRIPT" "$MAKEROOT/tools/package_psp.sh"
 cp "$ROOT/RELEASE_PACKAGE_README.txt" "$MAKEROOT/RELEASE_PACKAGE_README.txt"
 cp "$SRC/EBOOT.PBP" "$MAKEROOT/EBOOT.PBP"
 cp "$SRC/fonts/Inter-Regular.ttf" "$SRC/fonts/DroidSansFallback.ttf" "$MAKEROOT/fonts/"
+cp "$ROOT/fonts/LICENSE-Inter-OFL.txt" "$ROOT/fonts/LICENSE-DroidSansFallback-Apache-2.0.txt" "$MAKEROOT/fonts/"
 make -s -C "$MAKEROOT" package PACKAGE_VERSION=v4.0.0 PACKAGE_OUTPUT="$TMP/make package.zip"
 [[ -f "$TMP/make package.zip" ]] || fail "make package target failed"
 expect_failure make -s -C "$MAKEROOT" package \

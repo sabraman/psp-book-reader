@@ -12,7 +12,7 @@ This release fixes font loading on device, adds bold/italic rendering and user-s
 
 ## Upgrading
 
-The app now resolves `fonts/`, `books/`, and settings relative to the folder containing `EBOOT.PBP`. If you previously kept books or fonts in the Memory Stick root or another loader working directory, move them next to `EBOOT.PBP` before upgrading. Progress files stored in the old location are not migrated automatically.
+The app anchors its working directory to the folder containing `EBOOT.PBP` when the loader supplies that path. If you previously kept books or fonts in the Memory Stick root or another loader working directory, move them next to `EBOOT.PBP` before upgrading. Progress files stored in the old location are not migrated automatically.
 
 ## Changes
 
@@ -39,4 +39,4 @@ The app now resolves `fonts/`, `books/`, and settings relative to the folder con
 
 - Host tests: 191 passed, including a 20,000-iteration fuzz pass.
 - PSP build completed with PSPDEV.
-- PPSSPP smoke tests covered font fallback, synthetic and supplied bold/italic variants, and both landscape and TATE orientations.
+- PPSSPP smoke test of the packaged release: the library and a book opened normally. Feature-level font and orientation checks are recorded in PR #12.

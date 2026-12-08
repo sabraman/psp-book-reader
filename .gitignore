@@ -10,6 +10,7 @@
 *.PBP
 PARAM.SFO
 EBOOT.PBP
+/PSP-BookReader-v*.zip
 
 # Runtime
 debug.log

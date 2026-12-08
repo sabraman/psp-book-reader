@@ -17,17 +17,64 @@ SOURCE=${2:-$ROOT}
 OUTPUT=${3:-$ROOT/PSP-BookReader-v${VERSION#v}.zip}
 VERSION=${VERSION#v}
 
-if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]]; then
+if [[ ! "$VERSION" =~ ^[A-Za-z0-9._-]+$ || ${#VERSION} -gt 64 ]]; then
   echo "Invalid version: $VERSION" >&2
   exit 1
 fi
 
-for required in \
-  "$SOURCE/EBOOT.PBP" \
-  "$SOURCE/fonts/Inter-Regular.ttf" \
-  "$SOURCE/fonts/DroidSansFallback.ttf"; do
-  if [[ ! -f "$required" ]]; then
-    echo "Missing required release file: $required" >&2
+file_size() {
+  stat -c%s "$1" 2>/dev/null || stat -f%z "$1"
+}
+
+validate_file() {
+  local path=$1 max_bytes=$2 kind=$3 size signature
+  if [[ ! -f "$path" || -L "$path" ]]; then
+    echo "Missing or non-regular release file: $path" >&2
+    exit 1
+  fi
+  size=$(file_size "$path")
+  if (( size <= 0 || size > max_bytes )); then
+    echo "Release file out of size bounds: $path ($size bytes)" >&2
+    exit 1
+  fi
+  signature=$(od -An -tx1 -N4 "$path" | tr -d ' \n')
+  case "$kind" in
+    pbp)
+      if [[ "$signature" != "00504250" ]]; then
+        echo "Invalid PBP signature: $path" >&2
+        exit 1
+      fi
+      ;;
+    ttf)
+      if [[ "$signature" != "00010000" && "$signature" != "74727565" &&
+            "$signature" != "74797031" ]]; then
+        echo "Invalid TTF signature: $path" >&2
+        exit 1
+      fi
+      ;;
+  esac
+}
+
+# Hard bounds keep a malformed release input from exhausting disk or
+# producing an unbootable package. The bundled files are far below
+# these limits (EBOOT ~6 MiB, Droid ~4 MiB).
+validate_file "$SOURCE/EBOOT.PBP" $((16 * 1024 * 1024)) pbp
+validate_file "$SOURCE/fonts/Inter-Regular.ttf" $((8 * 1024 * 1024)) ttf
+validate_file "$SOURCE/fonts/DroidSansFallback.ttf" $((8 * 1024 * 1024)) ttf
+
+TOTAL_BYTES=$(( $(file_size "$SOURCE/EBOOT.PBP") +
+                $(file_size "$SOURCE/fonts/Inter-Regular.ttf") +
+                $(file_size "$SOURCE/fonts/DroidSansFallback.ttf") ))
+if (( TOTAL_BYTES > 32 * 1024 * 1024 )); then
+  echo "Release inputs exceed total size bound: $TOTAL_BYTES bytes" >&2
+  exit 1
+fi
+
+for license in \
+  "$ROOT/fonts/LICENSE-Inter-OFL.txt" \
+  "$ROOT/fonts/LICENSE-DroidSansFallback-Apache-2.0.txt"; do
+  if [[ ! -f "$license" ]]; then
+    echo "Missing required font license: $license" >&2
     exit 1
   fi
 done
@@ -41,10 +88,12 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-mkdir -p "$STAGE/PSP-BookReader/fonts"
+mkdir -p "$STAGE/PSP-BookReader/fonts" "$STAGE/PSP-BookReader/books"
 cp "$SOURCE/EBOOT.PBP" "$STAGE/PSP-BookReader/EBOOT.PBP"
 cp "$SOURCE/fonts/Inter-Regular.ttf" "$STAGE/PSP-BookReader/fonts/Inter-Regular.ttf"
 cp "$SOURCE/fonts/DroidSansFallback.ttf" "$STAGE/PSP-BookReader/fonts/DroidSansFallback.ttf"
+cp "$ROOT/fonts/LICENSE-Inter-OFL.txt" "$STAGE/PSP-BookReader/fonts/LICENSE-Inter-OFL.txt"
+cp "$ROOT/fonts/LICENSE-DroidSansFallback-Apache-2.0.txt" "$STAGE/PSP-BookReader/fonts/LICENSE-DroidSansFallback-Apache-2.0.txt"
 cp "$ROOT/RELEASE_PACKAGE_README.txt" "$STAGE/PSP-BookReader/README.txt"
 
 mkdir -p "$(dirname "$OUTPUT")"
