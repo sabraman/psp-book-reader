@@ -50,18 +50,29 @@ host-test: tests/host_test.cpp tests/stubs/text_renderer.h \
 # Command-line/environment values are kept literal: a version such as
 # '$(shell touch pwned)' must reach the script's validator, not execute
 # during make expansion. Only the default is evaluated by git.
-ifneq ($(filter command line environment,$(origin PACKAGE_VERSION)),)
+ifneq ($(filter command% environment,$(origin PACKAGE_VERSION)),)
 override PACKAGE_VERSION := $(value PACKAGE_VERSION)
 else
 PACKAGE_VERSION := $(shell git describe --tags --always --dirty)
 endif
-PACKAGE_VERSION_NORMALIZED = $(patsubst v%,%,$(PACKAGE_VERSION))
-PACKAGE_SOURCE ?= $(CURDIR)
-PACKAGE_OUTPUT ?= $(CURDIR)/PSP-BookReader-v$(PACKAGE_VERSION_NORMALIZED).zip
-export PACKAGE_VERSION
+PACKAGE_VERSION_NORMALIZED := $(patsubst v%,%,$(PACKAGE_VERSION))
+ifneq ($(filter command% environment,$(origin PACKAGE_SOURCE)),)
+override PACKAGE_SOURCE := $(value PACKAGE_SOURCE)
+else
+PACKAGE_SOURCE := $(CURDIR)
+endif
+ifneq ($(filter command% environment,$(origin PACKAGE_OUTPUT)),)
+override PACKAGE_OUTPUT := $(value PACKAGE_OUTPUT)
+else
+PACKAGE_OUTPUT := $(CURDIR)/PSP-BookReader-v$(PACKAGE_VERSION_NORMALIZED).zip
+endif
+# Export all three and expand them only in the recipe shell. This
+# avoids both Make expansion and shell command substitution on
+# untrusted values containing $(...).
+export PACKAGE_VERSION PACKAGE_SOURCE PACKAGE_OUTPUT
 .PHONY: package package-smoke
 package:
-	bash tools/package_psp.sh "$$PACKAGE_VERSION" "$(PACKAGE_SOURCE)" "$(PACKAGE_OUTPUT)"
+	bash tools/package_psp.sh "$$PACKAGE_VERSION" "$$PACKAGE_SOURCE" "$$PACKAGE_OUTPUT"
 
 # Packaging integration tests use a fixture EBOOT, so they run on any
 # host without PSPDEV and also exercise the public make target.

@@ -152,7 +152,9 @@ bash "$GITROOT/tools/package_psp.sh"
 pass "default git describe version and archive name"
 
 # The public make target works against a fixture source and cannot be
-# shell-injected through PACKAGE_VERSION.
+# shell-injected through PACKAGE_VERSION or path variables. Clear the
+# outer make's exported defaults so this fixture controls its paths.
+unset PACKAGE_VERSION PACKAGE_SOURCE PACKAGE_OUTPUT
 MAKEROOT="$TMP/make root"
 mkdir -p "$MAKEROOT/tools" "$MAKEROOT/fonts"
 cp "$ROOT/Makefile" "$MAKEROOT/Makefile"
@@ -174,7 +176,16 @@ expect_failure make -s -C "$MAKEROOT" package \
 expect_failure make -s -C "$MAKEROOT" package \
   'PACKAGE_VERSION=$(shell touch pwned)' PACKAGE_OUTPUT="$TMP/injected.zip"
 [[ ! -e "$MAKEROOT/pwned" ]] || fail "PACKAGE_VERSION make expansion executed"
+# Path variables must be literal through both Make and the recipe shell.
+# shellcheck disable=SC2016
+expect_failure make -s -C "$MAKEROOT" package PACKAGE_VERSION=1.0.0 \
+  'PACKAGE_SOURCE=$(shell touch pwned)' PACKAGE_OUTPUT="$TMP/injected.zip"
+[[ ! -e "$MAKEROOT/pwned" ]] || fail "PACKAGE_SOURCE make expansion executed"
+# shellcheck disable=SC2016
+make -s -C "$MAKEROOT" package PACKAGE_VERSION=1.0.0 \
+  'PACKAGE_OUTPUT=$(shell touch pwned)/out.zip'
+[[ ! -e "$MAKEROOT/pwned" ]] || fail "PACKAGE_OUTPUT shell expansion executed"
 [[ ! -e "$TMP/injected.zip" ]] || fail "injected version produced an archive"
-pass "make package target, default naming, and version-injection rejection"
+pass "make package target, default naming, and version/path-injection rejection"
 
 echo "All packaging tests passed"
