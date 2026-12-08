@@ -33,7 +33,14 @@ for required in \
 done
 
 STAGE=$(mktemp -d)
-trap 'rm -rf "$STAGE"' EXIT
+TMP_DIR=""
+cleanup() {
+  rm -rf "$STAGE"
+  if [[ -n "$TMP_DIR" ]]; then
+    rm -rf "$TMP_DIR"
+  fi
+}
+trap cleanup EXIT
 mkdir -p "$STAGE/PSP-BookReader/fonts"
 cp "$SOURCE/EBOOT.PBP" "$STAGE/PSP-BookReader/EBOOT.PBP"
 cp "$SOURCE/fonts/Inter-Regular.ttf" "$STAGE/PSP-BookReader/fonts/Inter-Regular.ttf"
@@ -42,9 +49,13 @@ cp "$ROOT/RELEASE_PACKAGE_README.txt" "$STAGE/PSP-BookReader/README.txt"
 
 mkdir -p "$(dirname "$OUTPUT")"
 OUTPUT=$(cd "$(dirname "$OUTPUT")" && pwd)/$(basename "$OUTPUT")
+# Always build a fresh archive. Updating an existing zip with `zip -r`
+# would preserve stale entries from earlier packaging runs.
+TMP_DIR=$(mktemp -d "$(dirname "$OUTPUT")/.psp-package.XXXXXX")
 (
   cd "$STAGE"
-  zip -q -r "$OUTPUT" PSP-BookReader
+  zip -q -r "$TMP_DIR/package.zip" PSP-BookReader
 )
+mv -f "$TMP_DIR/package.zip" "$OUTPUT"
 
 echo "Created $OUTPUT"

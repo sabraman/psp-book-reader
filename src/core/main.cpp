@@ -660,9 +660,8 @@ int main(int argc, char *argv[]) {
       // Background Gradient Simulate
       for (int i = 0; i < 272; i++) {
         uint8_t r = 10 + (i * 20 / 272);
-        uint8_t g = 10 + (i * 20 / 272);
         uint8_t b = 25 + (i * 30 / 272);
-        SDL_SetRenderDrawColor(sdlRenderer, r, g, b, 255);
+        SDL_SetRenderDrawColor(sdlRenderer, r, r, b, 255);
         SDL_RenderDrawLine(sdlRenderer, 0, i, 480, i);
       }
 

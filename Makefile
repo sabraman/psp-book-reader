@@ -40,7 +40,7 @@ host-test: tests/host_test.cpp tests/stubs/text_renderer.h \
 	awk '/enum class TextStyle/,/};/ {sub(/\/\/.*$$/,""); print}' include/text_renderer.h | tr -d ' \t\r' > .enum-real.txt; awk '/enum class TextStyle/,/};/ {sub(/\/\/.*$$/,""); print}' tests/stubs/text_renderer.h | tr -d ' \t\r' > .enum-stub.txt; [ -s .enum-real.txt ] && [ -s .enum-stub.txt ] && cmp -s .enum-real.txt .enum-stub.txt || { echo 'TextStyle enum in tests/stubs/text_renderer.h is out of sync with include/text_renderer.h'; rm -f .enum-real.txt .enum-stub.txt; exit 1; }; rm -f .enum-real.txt .enum-stub.txt
 	awk '/enum class FontMode/,/};/ {sub(/\/\/.*$$/,""); print}' include/text_renderer.h | tr -d ' \t\r' > .enum-real.txt; awk '/enum class FontMode/,/};/ {sub(/\/\/.*$$/,""); print}' tests/stubs/text_renderer.h | tr -d ' \t\r' > .enum-stub.txt; [ -s .enum-real.txt ] && [ -s .enum-stub.txt ] && cmp -s .enum-real.txt .enum-stub.txt || { echo 'FontMode enum in tests/stubs/text_renderer.h is out of sync with include/text_renderer.h'; rm -f .enum-real.txt .enum-stub.txt; exit 1; }; rm -f .enum-real.txt .enum-stub.txt
 	awk '/enum TextFlag/,/};/ {sub(/\/\/.*$$/,""); print}' include/text_renderer.h | tr -d ' \t\r' > .enum-real.txt; awk '/enum TextFlag/,/};/ {sub(/\/\/.*$$/,""); print}' tests/stubs/text_renderer.h | tr -d ' \t\r' > .enum-stub.txt; [ -s .enum-real.txt ] && [ -s .enum-stub.txt ] && cmp -s .enum-real.txt .enum-stub.txt || { echo 'TextFlag enum in tests/stubs/text_renderer.h is out of sync with include/text_renderer.h'; rm -f .enum-real.txt .enum-stub.txt; exit 1; }; rm -f .enum-real.txt .enum-stub.txt
-	$(HOSTCXX) -std=c++11 -Wall -Wextra -gline-tables-only \
+	$(HOSTCXX) -std=c++11 -Wall -Wextra -g \
 	  -fsanitize=address,undefined \
 	  -Itests/stubs -Isrc/core -Isrc/renderer -Iinclude tests/host_test.cpp \
 	  src/parser/html_text_extractor.cpp -o host-test
@@ -48,6 +48,14 @@ host-test: tests/host_test.cpp tests/stubs/text_renderer.h \
 
 # User-facing release archive (requires a built EBOOT.PBP).
 PACKAGE_VERSION ?= $(shell git describe --tags --always --dirty)
-.PHONY: package
-package: EBOOT.PBP
-	bash tools/package_psp.sh "$(PACKAGE_VERSION)"
+PACKAGE_SOURCE ?= $(CURDIR)
+PACKAGE_OUTPUT ?= $(CURDIR)/PSP-BookReader-v$(PACKAGE_VERSION).zip
+export PACKAGE_VERSION
+.PHONY: package package-smoke
+package:
+	bash tools/package_psp.sh "$$PACKAGE_VERSION" "$(PACKAGE_SOURCE)" "$(PACKAGE_OUTPUT)"
+
+# Packaging integration tests use a fixture EBOOT, so they run on any
+# host without PSPDEV and also exercise the public make target.
+package-smoke:
+	bash tests/package_psp_test.sh
