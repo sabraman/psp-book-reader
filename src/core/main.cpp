@@ -51,16 +51,17 @@ struct LineSegment {
 };
 static_assert(sizeof(LineSegment) == 8, "LineSegment packing changed");
 
+// The chapterLines static array is zero-initialized before use.
 struct LineInfo {
-  char text[MAX_LINE_LEN];
+  char text[MAX_LINE_LEN]; // cppcheck-suppress uninitMemberVarNoCtor
   TextStyle style;
-  int startWordIdx;  // Used for anchor tracking during reflow
-  uint64_t cacheKey; // Pre-calculated render key
-  bool isBlank;      // True only for slots written by the blank-line path
+  int startWordIdx;  // cppcheck-suppress uninitMemberVarNoCtor
+  uint64_t cacheKey; // cppcheck-suppress uninitMemberVarNoCtor
+  bool isBlank;      // cppcheck-suppress uninitMemberVarNoCtor
   // Emphasis segments within text[], set by processLayout.
   // segCount == 1 means uniform flags (whole-line fast path).
-  LineSegment segs[MAX_LINE_SEGMENTS];
-  int segCount;
+  LineSegment segs[MAX_LINE_SEGMENTS]; // cppcheck-suppress uninitMemberVarNoCtor
+  int segCount; // cppcheck-suppress uninitMemberVarNoCtor
 };
 
 static int layoutMargin = 24;
@@ -659,9 +660,8 @@ int main(int argc, char *argv[]) {
       // Background Gradient Simulate
       for (int i = 0; i < 272; i++) {
         uint8_t r = 10 + (i * 20 / 272);
-        uint8_t g = 10 + (i * 20 / 272);
         uint8_t b = 25 + (i * 30 / 272);
-        SDL_SetRenderDrawColor(sdlRenderer, r, g, b, 255);
+        SDL_SetRenderDrawColor(sdlRenderer, r, r, b, 255);
         SDL_RenderDrawLine(sdlRenderer, 0, i, 480, i);
       }
 
@@ -913,7 +913,7 @@ int main(int argc, char *argv[]) {
 
             if (split != std::string::npos) {
               t2 = t1.substr(split + 1);
-              t1 = t1.substr(0, split);
+              t1.resize(split);
               renderer.RenderTextCentered(t1.c_str(), 200, 0xFFFFFFFF,
                                           TextStyle::TITLE, 90.0f);
               renderer.RenderTextCentered(t2.c_str(), 240, 0xFFFFFFFF,

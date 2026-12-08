@@ -106,15 +106,16 @@ void RecursiveParseNcx(pugi::xml_node parent, const std::string &rootDir,
       std::string srcStr = src;
       size_t hash = srcStr.find('#');
       if (hash != std::string::npos)
-        srcStr = srcStr.substr(0, hash);
+        srcStr.resize(hash);
 
       // Resolve relative path
       std::string fullHref = rootDir + srcStr;
 
       // Only use the first title encountered for a href to avoid overwriting
       // main chapters with sub-sections
+      // C++11 has no try_emplace; keep the find-before-insert guard.
       if (hrefToTitle.find(fullHref) == hrefToTitle.end()) {
-        hrefToTitle[fullHref] = label;
+        hrefToTitle[fullHref] = label; // cppcheck-suppress stlFindInsert
         // DebugLogger::Log("NCX Match: %s -> %s", fullHref.c_str(), label);
       }
     }

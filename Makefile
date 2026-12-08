@@ -40,8 +40,41 @@ host-test: tests/host_test.cpp tests/stubs/text_renderer.h \
 	awk '/enum class TextStyle/,/};/ {sub(/\/\/.*$$/,""); print}' include/text_renderer.h | tr -d ' \t\r' > .enum-real.txt; awk '/enum class TextStyle/,/};/ {sub(/\/\/.*$$/,""); print}' tests/stubs/text_renderer.h | tr -d ' \t\r' > .enum-stub.txt; [ -s .enum-real.txt ] && [ -s .enum-stub.txt ] && cmp -s .enum-real.txt .enum-stub.txt || { echo 'TextStyle enum in tests/stubs/text_renderer.h is out of sync with include/text_renderer.h'; rm -f .enum-real.txt .enum-stub.txt; exit 1; }; rm -f .enum-real.txt .enum-stub.txt
 	awk '/enum class FontMode/,/};/ {sub(/\/\/.*$$/,""); print}' include/text_renderer.h | tr -d ' \t\r' > .enum-real.txt; awk '/enum class FontMode/,/};/ {sub(/\/\/.*$$/,""); print}' tests/stubs/text_renderer.h | tr -d ' \t\r' > .enum-stub.txt; [ -s .enum-real.txt ] && [ -s .enum-stub.txt ] && cmp -s .enum-real.txt .enum-stub.txt || { echo 'FontMode enum in tests/stubs/text_renderer.h is out of sync with include/text_renderer.h'; rm -f .enum-real.txt .enum-stub.txt; exit 1; }; rm -f .enum-real.txt .enum-stub.txt
 	awk '/enum TextFlag/,/};/ {sub(/\/\/.*$$/,""); print}' include/text_renderer.h | tr -d ' \t\r' > .enum-real.txt; awk '/enum TextFlag/,/};/ {sub(/\/\/.*$$/,""); print}' tests/stubs/text_renderer.h | tr -d ' \t\r' > .enum-stub.txt; [ -s .enum-real.txt ] && [ -s .enum-stub.txt ] && cmp -s .enum-real.txt .enum-stub.txt || { echo 'TextFlag enum in tests/stubs/text_renderer.h is out of sync with include/text_renderer.h'; rm -f .enum-real.txt .enum-stub.txt; exit 1; }; rm -f .enum-real.txt .enum-stub.txt
-	$(HOSTCXX) -std=c++11 -Wall -Wextra -gline-tables-only \
+	$(HOSTCXX) -std=c++11 -Wall -Wextra -g \
 	  -fsanitize=address,undefined \
 	  -Itests/stubs -Isrc/core -Isrc/renderer -Iinclude tests/host_test.cpp \
 	  src/parser/html_text_extractor.cpp -o host-test
 	./host-test --fuzz 20000; rc=$$?; rm -f host-test; rm -rf host-test.dSYM; exit $$rc
+
+# User-facing release archive (requires a built EBOOT.PBP).
+# Command-line/environment values are kept literal: a version such as
+# '$(shell touch pwned)' must reach the script's validator, not execute
+# during make expansion. Only the default is evaluated by git.
+ifneq ($(filter command% environment,$(origin PACKAGE_VERSION)),)
+override PACKAGE_VERSION := $(value PACKAGE_VERSION)
+else
+PACKAGE_VERSION := $(shell git describe --tags --always --dirty)
+endif
+PACKAGE_VERSION_NORMALIZED := $(patsubst v%,%,$(PACKAGE_VERSION))
+ifneq ($(filter command% environment,$(origin PACKAGE_SOURCE)),)
+override PACKAGE_SOURCE := $(value PACKAGE_SOURCE)
+else
+PACKAGE_SOURCE := $(CURDIR)
+endif
+ifneq ($(filter command% environment,$(origin PACKAGE_OUTPUT)),)
+override PACKAGE_OUTPUT := $(value PACKAGE_OUTPUT)
+else
+PACKAGE_OUTPUT := $(CURDIR)/PSP-BookReader-v$(PACKAGE_VERSION_NORMALIZED).zip
+endif
+# Export all three and expand them only in the recipe shell. This
+# avoids both Make expansion and shell command substitution on
+# untrusted values containing $(...).
+export PACKAGE_VERSION PACKAGE_SOURCE PACKAGE_OUTPUT
+.PHONY: package package-smoke
+package:
+	bash tools/package_psp.sh "$$PACKAGE_VERSION" "$$PACKAGE_SOURCE" "$$PACKAGE_OUTPUT"
+
+# Packaging integration tests use a fixture EBOOT, so they run on any
+# host without PSPDEV and also exercise the public make target.
+package-smoke:
+	bash tests/package_psp_test.sh
